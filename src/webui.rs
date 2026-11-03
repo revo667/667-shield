@@ -68,6 +68,9 @@ struct SlowStatus {
     deception: deception::DeceptionStatus,
     shell: shell_integration::ShellStatus,
     hosts_count: usize,
+    /// macOS root guard daemon: `None` if not installed, else its mode
+    /// ("live", "polling" or "starting").
+    root_guard: Option<&'static str>,
 }
 
 impl SlowStatus {
@@ -80,6 +83,13 @@ impl SlowStatus {
             hosts_count: std::fs::read_to_string(hosts::hosts_path())
                 .map(|c| hosts::managed_domain_count(&c))
                 .unwrap_or(0),
+            root_guard: crate::service::live_guard_installed().then(|| {
+                match crate::service::live_guard_status() {
+                    Some(l) if l.contains("live monitoring active") => "live",
+                    Some(_) => "polling",
+                    None => "starting",
+                }
+            }),
         }
     }
 }
@@ -139,6 +149,12 @@ impl App {
         self.set_clipper(true);
         let mut on = vec!["process watchdog", "clipboard guard"];
         match self.browsers.get(self.selected) {
+            // The root guard daemon already watches every browser, live; a
+            // second, polling shield here would only duplicate its alerts.
+            Some(_) if crate::service::live_guard_installed() => {
+                self.log.info("ui", "Browser Shield runs in the root live guard (see 667shield status)");
+                on.push("Browser Shield (root live guard)");
+            }
             Some(_) => {
                 self.set_shield(true);
                 on.push("Browser Shield");
@@ -154,6 +170,17 @@ impl App {
     }
 
     fn set_shield(&mut self, on: bool) {
+        if self.slow.root_guard.is_some() {
+            // The root guard already watches every browser (live, armed) and
+            // this non-root dashboard cannot stop it; a second shield here
+            // would only poll and duplicate its alerts.
+            self.shield.stop();
+            self.log.info(
+                "ui",
+                "Browser Shield is run by the root guard for every browser; remove it with: sudo 667shield uninstall",
+            );
+            return;
+        }
         if on {
             let Some(b) = self.browsers.get(self.selected).cloned() else {
                 self.log.warn("ui", "select a browser before enabling Browser Shield");
@@ -256,7 +283,11 @@ impl App {
             "rss_mb": rss,
             "signatures": { "c2": self.db.c2_domains.len(), "exfil": self.db.exfil_hosts.len(), "ports": self.db.c2_ports.len() },
             "guards": {
-                "shield": { "on": self.shield.running(), "armed": self.shield_armed },
+                "shield": {
+                    "on": self.shield.running() || self.slow.root_guard.is_some(),
+                    "armed": self.shield_armed || self.slow.root_guard.is_some(),
+                    "root_guard": self.slow.root_guard,
+                },
                 "watchdog": { "on": self.watchdog.running(), "autokill": self.watchdog_autokill },
                 "clipper": { "on": self.clipper.running(), "restore": self.clipper_restore },
                 "deception": { "on": decep.active, "supported": decep.supported },

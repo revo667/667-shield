@@ -16,7 +16,7 @@ the shield process itself idles around ~15 MB — a fraction of a commercial AV.
 
 | Layer | What it does |
 |-------|--------------|
-| **Browser Shield** | Watches a selected browser's secret files (Cookies, Login Data, Local State, …). If any process that is *not* the browser opens them, it **contains** that process — freezes it *and* cuts its internet — so even a file it already read cannot be sent out. Installed browsers are auto-detected. |
+| **Browser Shield** | Watches a selected browser's secret files (Cookies, Login Data, Local State, …). When a process that is *not* the browser touches them, it alerts and (armed) **contains** that process: freezes it *and* cuts its internet, so a file it already read cannot be sent out. On macOS as root it sees every access live through Endpoint Security; otherwise it polls every 2 s and can miss a fast copy (see [Browser Shield on macOS](#browser-shield-on-macos)). Installed browsers are auto-detected, Zen included. |
 | **Process Watchdog** | Scans running processes against a known stealer/dropper signature set; on a match it contains the process (freeze + internet cut) immediately, and optionally terminates it. |
 | **Exfil block** | Known anonymous upload/paste hosts that stealers use to ship stolen data (gofile, transfer.sh, api.telegram.org, …) are null-routed system-wide, alongside C2 domains. |
 | **Clipboard Clipper Guard** | Detects "clipper" malware swapping a copied BTC/ETH/TRON address for the attacker's, and restores the original. |
@@ -62,7 +62,8 @@ On Windows the background resident runs in your own user session (so the
 clipboard guard, your browser's secret files and the dashboard all work),
 launched with no console window; auto-start is a per-user **Task Scheduler**
 logon task that needs no administrator rights. `start`/`stop` also work on
-macOS/Linux; login auto-start is Windows-only in this build.
+macOS/Linux. On macOS `install` needs `sudo` and sets up two launchd jobs (see
+[below](#always-on-at-boot-macos)); on Linux login auto-start is not built yet.
 
 When running in the background the shield raises a small **desktop
 notification** whenever it catches or acts on something (a stealer detected, an
@@ -92,6 +93,68 @@ tiny in RAM. A legacy native window is still available behind a cargo feature
 Some actions need elevated rights: `hosts enable/disable`, the panic switch and
 Windows firewall rules require admin/root.
 
+### Browser Shield on macOS
+
+Run it with `sudo` for full protection:
+
+```sh
+sudo shield667 shield "Zen Browser" --arm
+```
+
+As root it subscribes to Endpoint Security file events through Apple's
+`eslogger` (macOS 13+), so every open, clone, copy, hard link or rename of a
+secret file (and its `-wal`/`-shm`/`-journal` companions) is seen as it
+happens, including a copy that takes a few milliseconds. On startup it opens a
+secret file itself and waits for that event to come back, which proves the
+pipeline works; if it does not, it says why and falls back to polling.
+
+- **Full Disk Access is required** for the app you start it from (Terminal,
+  iTerm, …): System Settings → Privacy & Security → Full Disk Access.
+- **Without sudo** it polls `lsof` every 2 s. That only catches a reader that
+  keeps a file open across a poll; in testing a 5 s reader was caught 3/3
+  times and a `cat` of the file 0/30 times.
+- **Trust is by code signature.** A process counts as the browser only if it
+  runs code signed with the vendor's Apple Team ID (checked with `codesign`
+  against the running process), not because of its name or folder. Pinned:
+  Chrome `EQHXZ8M8AV`, Firefox `43AQ936H96`, Zen `9V5K9TP787`; Edge, Brave,
+  Vivaldi and Opera take theirs from the installed app. SIP-protected OS
+  daemons (Spotlight, Time Machine, XProtect) are also trusted.
+
+Limits: the access is reported, not blocked (blocking needs Apple's Endpoint
+Security entitlement), so a stealer that reads and exits within milliseconds
+is alerted on but is gone before it can be frozen. eslogger reports every file
+open on the system, which costs some CPU while the shield runs (about 2% of
+one core in a 35 s test on an otherwise quiet machine).
+
+#### Always on at boot (macOS)
+
+```sh
+sudo "$(which shield667)" install
+```
+
+This installs:
+
+- **`com.667shield.guard`**, a root LaunchDaemon running `shield667 guard`:
+  the live Browser Shield for every browser with saved secrets, armed, from
+  boot. Its events go to `/Library/Logs/667shield-guard.log`, and alerts pop
+  up in the session of whoever is logged in at the screen.
+- **`com.667shield.agent`**, a LaunchAgent for the installing user: the usual
+  background resident (dashboard, watchdog, clipboard guard) at login. It
+  leaves Browser Shield to the root guard.
+
+Both run a root-owned copy of the binary at
+`/Library/PrivilegedHelperTools/667shield`, so nothing running as the user
+can swap the program that runs as root. Re-run `install` to deploy a new
+build. Give that copy Full Disk Access (System Settings → Privacy & Security
+→ Full Disk Access → + → Cmd+Shift+G → the path above), then restart the
+guard with `sudo launchctl kickstart -k system/com.667shield.guard`. A new
+build may need the permission again. `shield667 status` shows whether the
+guard is live or polling. `sudo shield667 uninstall` removes everything.
+
+Armed means a false positive gets frozen too. Third-party backup or antivirus
+tools that read every file are not trusted. If one stops responding,
+`shield667 resume <pid>` unfreezes it.
+
 ### Windows builds (CI)
 
 [`.github/workflows/windows-build.yml`](.github/workflows/windows-build.yml)
@@ -116,7 +179,8 @@ protection and open the dashboard, as described above.
 | Capability | macOS / Linux | Windows |
 |------------|---------------|---------|
 | Browser detection, inspector, scanner, clipper, watchdog, webhook, hosts | ✅ | ✅ |
-| Browser Shield open-handle detection | ✅ (`lsof`) | ✅ (Restart Manager) |
+| Browser Shield open-handle detection | ✅ macOS as root: live (Endpoint Security via `eslogger`); otherwise 2 s `lsof` polling | ✅ 2 s polling (Restart Manager) |
+| Browser Shield trust by code signature | ✅ macOS (`codesign`, Team ID); Linux: name + install folder | ⏳ name + install folder (Authenticode planned) |
 | Process freeze/resume | ✅ (SIGSTOP/CONT) | ✅ (`NtSuspendProcess`/`NtResumeProcess`) |
 | Panic network/DNS/session-lock | ✅ | ✅ |
 | Firewall C2 port block | ⏳ pf/nftables module planned | ✅ (`netsh`) |
@@ -149,9 +213,9 @@ blocklist, and can be extended/overridden with a runtime JSON file.
 
 ## Tests
 
-`cargo test` — 64 unit tests cover the pure logic (entropy, hashing, IOC
+`cargo test` — 84 unit tests cover the pure logic (entropy, hashing, IOC
 extraction, hosts-file editing and factory reset, clipper state machine, lsof
-parsing, browser file selection and legitimate-process checks, deception
+parsing, browser file selection and legitimate-process checks, code-signature trust, eslogger event parsing, deception
 revert bookkeeping, session-lock permissions, UI request gating, DPI vendor
 resolution). Network-dependent tests are `#[ignore]`d.
 

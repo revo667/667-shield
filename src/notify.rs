@@ -82,6 +82,15 @@ fn build_command(title: &str, body: &str) -> Option<std::process::Command> {
             mac_escape(body),
             mac_escape(title),
         );
+        // The root guard daemon has no desktop of its own: post the pop-up
+        // into the session of whoever is logged in at the screen, as them.
+        if crate::platform::is_root() {
+            let uid = console_uid()?;
+            let mut c = Command::new("/bin/launchctl");
+            c.args(["asuser", &uid.to_string(), "/usr/bin/sudo", "-u", &format!("#{uid}"), "/usr/bin/osascript", "-e"])
+                .arg(script);
+            return Some(c);
+        }
         let mut c = Command::new("osascript");
         c.arg("-e").arg(script);
         return Some(c);
@@ -130,6 +139,15 @@ fn spawn_reaped(cmd: Option<std::process::Command>) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// The user logged in at the screen (owner of /dev/console); `None` at the
+/// login window, when there is nobody to show a pop-up to.
+#[cfg(target_os = "macos")]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/dev/console").ok()?.uid();
+    (uid != 0).then_some(uid)
 }
 
 #[cfg(target_os = "macos")]

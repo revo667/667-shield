@@ -317,6 +317,63 @@ pub fn unblock_process_network(exe_path: &str, log: &EventLog) -> Result<()> {
 
 // ----------------------------------------------------------------------- EDR
 
+/// Is this process running as root (uid 0)? Asked once from `id -u`, so no
+/// libc binding is needed.
+#[cfg(unix)]
+pub fn is_root() -> bool {
+    static ROOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ROOT.get_or_init(|| {
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
+    })
+}
+
+/// When running as root on someone's behalf (under `sudo`, or as the macOS
+/// guard daemon, which is told its user through `SHIELD667_USER`), that user's
+/// name. Their browsers and files are the ones to protect, not root's.
+#[cfg(unix)]
+pub fn guarded_user() -> Option<String> {
+    if !is_root() {
+        return None;
+    }
+    ["SHIELD667_USER", "SUDO_USER"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|u| !u.is_empty() && u != "root"))
+}
+
+/// Home directory of [`guarded_user`], if there is one.
+#[cfg(unix)]
+pub fn guarded_user_home() -> Option<PathBuf> {
+    user_home(&guarded_user()?)
+}
+
+/// A local user's home directory, from the OS user database.
+#[cfg(unix)]
+pub fn user_home(user: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        // "NFSHomeDirectory: /Users/name"
+        let out = Command::new("/usr/bin/dscl")
+            .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let dir = text.split_once(':')?.1.trim();
+        (!dir.is_empty()).then(|| PathBuf::from(dir))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // "name:x:uid:gid:gecos:/home/name:/bin/sh"
+        let out = Command::new("getent").args(["passwd", user]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let dir = text.trim().split(':').nth(5)?;
+        (!dir.is_empty()).then(|| PathBuf::from(dir))
+    }
+}
+
 /// PIDs that must never be frozen: the shield itself (it would hang) and the
 /// OS's own earliest processes (idle/System on Windows, init and kernel
 /// threads on Unix).

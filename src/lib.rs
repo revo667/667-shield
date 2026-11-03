@@ -21,8 +21,12 @@
 pub mod browser_shield;
 pub mod browsers;
 pub mod clipboard;
+#[cfg(target_os = "macos")]
+pub mod codesign;
 pub mod deception;
 pub mod dpi;
+#[cfg(target_os = "macos")]
+pub mod eslog;
 pub mod hosts;
 pub mod shell_integration;
 pub mod inspector;

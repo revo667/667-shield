@@ -39,6 +39,7 @@ fn main() {
         "stop" => cmd_service(shield667::service::stop(&log)),
         "install" => cmd_service(shield667::service::install(&log)),
         "uninstall" => cmd_service(shield667::service::uninstall(&log)),
+        "guard" => cmd_guard(),
         "status" => cmd_status(&db),
         "inspect" => cmd_inspect(rest),
         "scan" => cmd_scan(rest, &db, &log),
@@ -125,6 +126,22 @@ fn cmd_resident() -> i32 {
     }
 }
 
+/// The root guard (what the macOS LaunchDaemon runs; by hand: `sudo shield667
+/// guard`): Browser Shield for every browser with saved secrets, armed, live
+/// where possible. Alerts are logged to stderr and raised as desktop pop-ups.
+fn cmd_guard() -> i32 {
+    let log = EventLog::new(true).with_desktop_alerts(true);
+    let installed = browsers::detect_installed();
+    if installed.is_empty() {
+        // A clean exit: launchd does not restart the guard for this.
+        log.warn("guard", "no browser with saved secrets found — nothing to guard");
+        return 0;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    browser_shield::run_all(installed, true, &log, Duration::from_secs(2), stop);
+    0
+}
+
 /// Report the result of a service command (start/stop/install/uninstall).
 fn cmd_service(r: anyhow::Result<()>) -> i32 {
     match r {
@@ -161,6 +178,15 @@ fn cmd_status(db: &ThreatDb) -> i32 {
         for f in &findings {
             println!("  ! pid={} {} — {}", f.pid, f.name, f.reason);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if shield667::service::live_guard_installed() {
+        let state = shield667::service::live_guard_status().unwrap_or_else(|| "no state logged yet".into());
+        println!("live guard (root daemon): installed — {state}");
+        println!("  log: {}", shield667::service::GUARD_LOG);
+    } else {
+        println!("live guard (root daemon): not installed (sudo 667shield install)");
     }
     0
 }
@@ -480,7 +506,10 @@ background service (keeps running after this window closes)
   start                      start protection in the background (detached)
   stop                       stop the background protection
   install                    auto-start on login + right-click "667 Shield ile Tara"
+                             (macOS: sudo; also a root live-guard daemon)
   uninstall                  remove auto-start and the right-click menu
+  guard                      root guard: armed Browser Shield for all browsers
+                             (what the macOS daemon runs; by hand: sudo)
 
 inspection & detection
   status                     overview: signatures, hosts, browsers, live threats

@@ -27,6 +27,11 @@ pub struct Installed {
     pub process_stems: Vec<String>,
     /// The sensitive files a stealer would read. Only existing paths are kept.
     pub secret_files: Vec<PathBuf>,
+    /// macOS: Apple Team IDs whose signed code *is* this browser (main app and
+    /// helpers). Browser Shield trusts a process by its signature, not by its
+    /// name or folder. Empty elsewhere, or if the signer could not be learned.
+    #[serde(default)]
+    pub team_ids: Vec<String>,
 }
 
 impl Installed {
@@ -46,7 +51,41 @@ struct Candidate {
 
 #[cfg(not(windows))]
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    // As root (sudo, or the macOS guard daemon) the secrets to guard are still
+    // the user's, not root's.
+    crate::platform::guarded_user_home().or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+}
+
+/// Apple Team IDs that sign each browser's code. Pinned where read from the
+/// vendor's notarized build (`codesign -dv`); otherwise learned from the
+/// installed app bundle, so only code from that same vendor is trusted.
+#[cfg(target_os = "macos")]
+fn mac_team_ids(name: &str) -> Vec<String> {
+    let pinned: &[&str] = match name {
+        "Google Chrome" => &["EQHXZ8M8AV"],
+        "Mozilla Firefox" => &["43AQ936H96"],
+        "Zen Browser" => &["9V5K9TP787"],
+        _ => &[],
+    };
+    if !pinned.is_empty() {
+        return pinned.iter().map(|s| s.to_string()).collect();
+    }
+    let bundle = match name {
+        "Microsoft Edge" => "Microsoft Edge.app",
+        "Brave" => "Brave Browser.app",
+        "Vivaldi" => "Vivaldi.app",
+        "Opera" => "Opera.app",
+        _ => return Vec::new(),
+    };
+    let mut roots = vec![PathBuf::from("/Applications")];
+    roots.extend(home().map(|h| h.join("Applications")));
+    roots
+        .iter()
+        .map(|r| r.join(bundle))
+        .filter(|b| b.exists())
+        .find_map(|b| crate::codesign::bundle_team_id(&b))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(windows)]
@@ -70,6 +109,7 @@ fn candidates() -> Vec<Candidate> {
         v.push(Candidate { name: "Opera", family: Family::Chromium, stems: &["opera"], chromium_user_data: roaming.as_ref().map(|b| b.join(r"Opera Software\Opera Stable")), gecko_profiles_dir: None });
         v.push(Candidate { name: "Opera GX", family: Family::Chromium, stems: &["opera", "opera_gx"], chromium_user_data: roaming.as_ref().map(|b| b.join(r"Opera Software\Opera GX Stable")), gecko_profiles_dir: None });
         v.push(Candidate { name: "Mozilla Firefox", family: Family::Gecko, stems: &["firefox"], chromium_user_data: None, gecko_profiles_dir: roaming.as_ref().map(|b| b.join(r"Mozilla\Firefox\Profiles")) });
+        v.push(Candidate { name: "Zen Browser", family: Family::Gecko, stems: &["zen"], chromium_user_data: None, gecko_profiles_dir: roaming.as_ref().map(|b| b.join(r"zen\Profiles")) });
     }
 
     #[cfg(target_os = "macos")]
@@ -82,6 +122,9 @@ fn candidates() -> Vec<Candidate> {
         v.push(Candidate { name: "Vivaldi", family: Family::Chromium, stems: &["vivaldi"], chromium_user_data: cu("Vivaldi"), gecko_profiles_dir: None });
         v.push(Candidate { name: "Opera", family: Family::Chromium, stems: &["opera"], chromium_user_data: cu("com.operasoftware.Opera"), gecko_profiles_dir: None });
         v.push(Candidate { name: "Mozilla Firefox", family: Family::Gecko, stems: &["firefox"], chromium_user_data: None, gecko_profiles_dir: cu("Firefox/Profiles") });
+        // Zen is Firefox-based: same Gecko profile files. Its processes are
+        // `zen` and `Zen GPU Helper` inside /Applications/Zen.app.
+        v.push(Candidate { name: "Zen Browser", family: Family::Gecko, stems: &["zen"], chromium_user_data: None, gecko_profiles_dir: cu("zen/Profiles") });
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -92,6 +135,7 @@ fn candidates() -> Vec<Candidate> {
         v.push(Candidate { name: "Chromium", family: Family::Chromium, stems: &["chromium"], chromium_user_data: cu("chromium"), gecko_profiles_dir: None });
         v.push(Candidate { name: "Brave", family: Family::Chromium, stems: &["brave"], chromium_user_data: cu("BraveSoftware/Brave-Browser"), gecko_profiles_dir: None });
         v.push(Candidate { name: "Mozilla Firefox", family: Family::Gecko, stems: &["firefox"], chromium_user_data: None, gecko_profiles_dir: home().map(|h| h.join(".mozilla/firefox")) });
+        v.push(Candidate { name: "Zen Browser", family: Family::Gecko, stems: &["zen"], chromium_user_data: None, gecko_profiles_dir: home().map(|h| h.join(".zen")) });
     }
 
     v
@@ -142,11 +186,16 @@ pub fn detect_installed() -> Vec<Installed> {
         if secret_files.is_empty() {
             continue; // not installed, or no profile/secrets yet
         }
+        #[cfg(target_os = "macos")]
+        let team_ids = mac_team_ids(c.name);
+        #[cfg(not(target_os = "macos"))]
+        let team_ids = Vec::new();
         out.push(Installed {
             name: c.name.to_string(),
             family: c.family,
             process_stems: c.stems.iter().map(|s| s.to_string()).collect(),
             secret_files,
+            team_ids,
         });
     }
     out

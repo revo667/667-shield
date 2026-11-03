@@ -398,9 +398,14 @@ function render(){
     </div>`).join("") || '<div class="empty">Tarayıcı bulunamadı.</div>';
   document.querySelectorAll("[data-bi]").forEach(e=>e.onclick=async()=>{await post("/api/select",{index:+e.dataset.bi}); refresh();});
   const sel=s.browsers[s.selected];
-  document.getElementById("shieldSel").textContent = sel?("Seçili: "+sel.name):"Önce bir tarayıcı seç";
+  const rg=s.guards.shield.root_guard;
+  document.getElementById("shieldSel").textContent = rg
+    ? ("Root servisi koruyor: tüm tarayıcılar, "+(rg==="live"?"canlı izleme":rg==="polling"?"yoklama modu (Tam Disk Erişimi yok, bkz. 667shield status)":"başlıyor…"))
+    : (sel?("Seçili: "+sel.name):"Önce bir tarayıcı seç");
   document.getElementById("shieldSw").checked=s.guards.shield.on;
   document.getElementById("shieldArmed").checked=s.guards.shield.armed;
+  document.getElementById("shieldSw").disabled=!!rg;
+  document.getElementById("shieldArmed").disabled=!!rg;
   document.getElementById("shieldFiles").innerHTML = sel?sel.secret_files.map(f=>`<div>› ${esc(f)}</div>`).join(""):"";
 
   // guards
