@@ -5,8 +5,14 @@ Shield to power the DPI-bypass feature (reaching ISP-blocked sites such as
 Discord, Roblox and Wattpad). 667 Shield runs them as:
 
 ```
-goodbyedpi.exe -5 --blacklist blacklist.txt
+goodbyedpi.exe <method> --blacklist blacklist.txt
 ```
+
+where `<method>` is one of the 7 Turkey presets in `presets.txt`. Since no
+single method works on every Turkish ISP, the shield tries each in turn, probes
+whether the blocked sites actually load, and keeps the first that works (saved
+for next time). The preset args are taken from the SplitWire-Turkey
+`turkey_dnsredir*.cmd` scripts (see below).
 
 ## Source & version
 
@@ -20,7 +26,9 @@ goodbyedpi.exe -5 --blacklist blacklist.txt
 The Turkey focus and the idea of a blacklist limited to Discord / Roblox /
 Wattpad come from **SplitWire-Turkey** by **cagritaskn**
 <https://github.com/cagritaskn/SplitWire-Turkey> (License: MIT). Our
-`blacklist.txt` is our own small list; `presets.txt` uses GoodbyeDPI's own modes.
+`blacklist.txt` is our own small list; `presets.txt` holds the 7 Turkey methods
+(modes, `--set-ttl`, Yandex DNS redirect) from SplitWire-Turkey's
+`turkey_dnsredir*.cmd` scripts.
 
 ## Files & checksums (SHA-256)
 

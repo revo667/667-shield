@@ -26,7 +26,9 @@ the shield process itself idles around ~15 MB — a fraction of a commercial AV.
 | **C2 Null-Routing** | Points known C2 domains at `0.0.0.0` in the hosts file (reversible "DNS factory reset"). |
 | **Panic Switch** | Drops the network, flushes DNS, kills browsers/messengers, locks Discord/Telegram session stores read-only, and (Windows) adds outbound C2 port blocks. Fully reversible. |
 | **EDR freeze** | Suspend/resume a process for analysis (SIGSTOP/SIGCONT on Unix). |
-| **DPI Bypass** | Runs the vendored GoodbyeDPI engine (`-5 --blacklist`) so ISP deep-packet-inspection can't keep you off Discord / Roblox / Wattpad. Windows only. See [Credits](#credits--thanks). |
+| **DPI Bypass** | Runs the vendored GoodbyeDPI engine so ISP deep-packet-inspection can't keep you off Discord / Roblox / Wattpad. No single method works on every Turkish ISP, so it **auto-tries the 7 known methods, probes which actually unblocks the sites, keeps the first that works and remembers it** for next time. Windows only. See [Credits](#credits--thanks). |
+| **Desktop Alerts** | When running in the background, raises a native pop-up on every catch/contain/neutralize event (Windows toast, macOS/Linux native notification) so you notice threats with the dashboard closed. |
+| **Background Service** | `start`/`stop` run the shield detached so it keeps protecting after the window closes; `install` registers a per-user login auto-start (Windows Task Scheduler, no admin) plus the right-click "667 Shield ile Tara" scan menu. |
 
 ## Build & run
 
@@ -43,6 +45,30 @@ the running shield instead of starting a second one. Guards that change the
 system (hosts null-routing, deception, DPI bypass, panic) stay off until you
 turn them on in the dashboard.
 
+### Run in the background (keep protecting after the window closes)
+
+The double-click/`run` mode is tied to its console window. To keep the shield
+running after you close the terminal — and start it automatically when you log
+in — use the service commands:
+
+```sh
+shield667 start       # start protection in the background (no window); survives closing this terminal
+shield667 stop        # stop the background protection
+shield667 install     # auto-start on login + add the right-click "667 Shield ile Tara" menu, then start now
+shield667 uninstall   # remove auto-start and the right-click menu, and stop
+```
+
+On Windows the background resident runs in your own user session (so the
+clipboard guard, your browser's secret files and the dashboard all work),
+launched with no console window; auto-start is a per-user **Task Scheduler**
+logon task that needs no administrator rights. `start`/`stop` also work on
+macOS/Linux; login auto-start is Windows-only in this build.
+
+When running in the background the shield raises a small **desktop
+notification** whenever it catches or acts on something (a stealer detected, an
+intruder frozen, a webhook neutralized) — so you see it even with the dashboard
+closed. The full history is always in the dashboard's live log.
+
 ```sh
 # Same from a terminal (any platform)
 ./target/release/shield667            # = shield667 run
@@ -54,6 +80,8 @@ turn them on in the dashboard.
 ./target/release/shield667 inspect ./suspect.exe
 ./target/release/shield667 shield "Google Chrome" --arm   # Browser Shield, foreground
 ./target/release/shield667 scan                           # temp/appdata webhook hunt
+./target/release/shield667 start                          # background protection (survives closing the terminal)
+./target/release/shield667 install                        # + auto-start on login, + right-click scan menu
 ```
 
 The UI is a small local web server (127.0.0.1:6670) serving a single dashboard;

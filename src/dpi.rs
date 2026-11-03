@@ -3,22 +3,46 @@
 //! as Discord, Roblox and Wattpad.
 //!
 //! The engine binaries live under `vendor/goodbyedpi/` (shipped next to the
-//! shield executable). We run `goodbyedpi.exe -5 --blacklist blacklist.txt`,
-//! exactly as the upstream GoodbyeDPI service script does, with a blacklist
-//! limited to the sites we want to unblock. Windows only (GoodbyeDPI uses the
-//! WinDivert driver); on other platforms the calls return a clear message.
+//! shield executable). We run `goodbyedpi.exe <preset> --blacklist
+//! blacklist.txt`, with a blacklist limited to the sites we want to unblock.
+//! Windows only (GoodbyeDPI uses the WinDivert driver); on other platforms the
+//! calls return a clear message.
 //!
-//! Engine: GoodbyeDPI 0.2.2 by ValdikSS (Apache-2.0). Turkey focus & default
-//! blacklist inspired by SplitWire-Turkey by cagritaskn (MIT). See README.
+//! **Auto-detection.** No single GoodbyeDPI method works on every Turkish ISP —
+//! which of the ~7 known methods gets through depends on the provider and the
+//! current blocking technique. So instead of hard-coding one, the shield tries
+//! each method in turn, probes whether the blocked sites actually become
+//! reachable, and keeps the first one that works — then remembers it (saved
+//! under the state dir) and uses it directly from then on. If a saved method
+//! later stops working, detection runs again.
+//!
+//! Engine: GoodbyeDPI 0.2.2 by ValdikSS (Apache-2.0). The Turkey method presets
+//! and default blacklist come from SplitWire-Turkey by cagritaskn (MIT). See
+//! README.
 
 use crate::log::EventLog;
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub const ENGINE: &str = "GoodbyeDPI 0.2.2";
 
 /// Default engine preset (GoodbyeDPI mode -5, as used by its own service script).
 pub const DEFAULT_PRESET: &str = "-5";
+
+/// Sites probed to decide whether a method actually got through. A method is
+/// accepted only if an HTTPS request to each of these completes — proving the
+/// ISP's DPI reset is no longer cutting the connection.
+pub const CANARIES: &[&str] = &["discord.com", "www.roblox.com"];
+
+/// Give the engine this long to attach the WinDivert driver before probing.
+const INIT_WAIT: Duration = Duration::from_millis(2500);
+/// Per-site probe timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Sites this feature unblocks by default (from `vendor/goodbyedpi/blacklist.txt`).
 pub const UNBLOCKS: &[&str] = &["Discord", "Roblox", "Wattpad"];
@@ -80,10 +104,11 @@ pub fn status() -> DpiStatus {
     }
 }
 
-/// Start the DPI-bypass engine. Returns the child process so the caller can
-/// stop it later. Requires administrator rights (the WinDivert driver).
+/// Launch the engine with the given preset args (plus our blacklist). No
+/// logging — detection calls this many times; [`start`] wraps it with logs for
+/// a single deliberate launch. Requires administrator rights (WinDivert).
 #[cfg(windows)]
-pub fn start(preset: &str, log: &EventLog) -> Result<std::process::Child> {
+fn spawn_engine(preset: &str) -> Result<Child> {
     use std::process::Command;
     let dir = vendor_dir().ok_or_else(|| anyhow!("vendored GoodbyeDPI engine not found"))?;
     let exe = engine_exe(&dir);
@@ -92,27 +117,40 @@ pub fn start(preset: &str, log: &EventLog) -> Result<std::process::Child> {
     }
     let blacklist = dir.join("blacklist.txt");
     let preset = if preset.trim().is_empty() { DEFAULT_PRESET } else { preset.trim() };
-    log.action(
-        "dpi",
-        format!("starting DPI bypass ({ENGINE} {preset}) for {}", UNBLOCKS.join(", ")),
-    );
-    let child = Command::new(&exe)
+    Command::new(&exe)
         .args(preset.split_whitespace())
         .arg("--blacklist")
         .arg(&blacklist)
         .current_dir(&dir)
         .spawn()
-        .map_err(|e| anyhow!("failed to launch engine (run as administrator?): {e}"))?;
-    log.action("dpi", format!("DPI bypass active (pid {})", child.id()));
-    Ok(child)
+        .map_err(|e| anyhow!("failed to launch engine (run as administrator?): {e}"))
 }
 
 #[cfg(not(windows))]
-pub fn start(_preset: &str, log: &EventLog) -> Result<std::process::Child> {
-    log.warn("dpi", "DPI bypass runs on Windows only (GoodbyeDPI/WinDivert)");
+fn spawn_engine(_preset: &str) -> Result<Child> {
     Err(anyhow!(
         "DPI bypass is Windows-only; build and run 667 Shield on Windows to use it"
     ))
+}
+
+/// Start the DPI-bypass engine with a single preset and log it. Kept for
+/// callers that drive one explicit method; auto-detection uses [`spawn_engine`]
+/// directly. Requires administrator rights (the WinDivert driver).
+pub fn start(preset: &str, log: &EventLog) -> Result<Child> {
+    log.action(
+        "dpi",
+        format!("starting DPI bypass ({ENGINE} {preset}) for {}", UNBLOCKS.join(", ")),
+    );
+    match spawn_engine(preset) {
+        Ok(child) => {
+            log.action("dpi", format!("DPI bypass active (pid {})", child.id()));
+            Ok(child)
+        }
+        Err(e) => {
+            log.warn("dpi", e.to_string());
+            Err(e)
+        }
+    }
 }
 
 /// Stop a running engine child started by [`start`].
@@ -143,8 +181,271 @@ pub fn presets() -> Vec<(String, String)> {
     }
 }
 
+/// The built-in Turkey method set, used when `presets.txt` is missing. Kept in
+/// sync with `vendor/goodbyedpi/presets.txt`. Order is the detection order:
+/// fuller methods (mode + TTL + DNS redirect) first, bare TTL last.
 fn default_presets() -> Vec<(String, String)> {
-    vec![("Standart".into(), "-5".into())]
+    const DNS: &str = "--dns-addr 77.88.8.8 --dns-port 1253 --dnsv6-addr 2a02:6b8::feed:0ff --dnsv6-port 1253";
+    vec![
+        ("Standart (TTL5+DNS)".into(), format!("-5 --set-ttl 5 {DNS}")),
+        ("Mod5+DNS".into(), format!("-5 {DNS}")),
+        ("Mod9+DNS".into(), format!("-9 {DNS}")),
+        ("TTL3+DNS".into(), format!("--set-ttl 3 {DNS}")),
+        ("Mod5".into(), "-5".into()),
+        ("Mod9".into(), "-9".into()),
+        ("Superonline (TTL3)".into(), "--set-ttl 3".into()),
+    ]
+}
+
+// ------------------------------------------------------------ auto-detection
+
+/// Which GoodbyeDPI method the shield has settled on, for the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// Not running.
+    #[default]
+    Off,
+    /// Searching for a working method.
+    Detecting { current: String, index: usize, total: usize },
+    /// A working method is active.
+    Active { method: String },
+    /// No method got through (or the engine failed).
+    Failed { msg: String },
+}
+
+impl Phase {
+    /// Short machine-readable tag for the UI.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Phase::Off => "off",
+            Phase::Detecting { .. } => "detecting",
+            Phase::Active { .. } => "active",
+            Phase::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// Shared, cheaply-clonable handle to the current [`Phase`].
+#[derive(Clone, Default)]
+pub struct DpiState(Arc<Mutex<Phase>>);
+
+impl DpiState {
+    pub fn get(&self) -> Phase {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn set(&self, p: Phase) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+}
+
+/// Owns the auto-detect/maintenance thread and the running engine. The engine
+/// child is owned inside the worker thread and torn down when the manager is
+/// stopped, so there is no cross-thread handoff of the process handle.
+#[derive(Default)]
+pub struct DpiManager {
+    stop: Option<Arc<AtomicBool>>,
+    handle: Option<JoinHandle<()>>,
+    state: DpiState,
+}
+
+impl DpiManager {
+    /// Current phase (safe to call from the UI thread any time).
+    pub fn phase(&self) -> Phase {
+        self.state.get()
+    }
+
+    /// Is the manager switched on (detecting or active)?
+    pub fn is_on(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    /// Turn DPI bypass on: start detection in the background. Returns at once;
+    /// progress shows up in [`phase`](Self::phase).
+    pub fn start(&mut self, log: &EventLog) {
+        if self.is_on() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = self.state.clone();
+        let lg = log.clone();
+        let s = stop.clone();
+        st.set(Phase::Detecting { current: String::new(), index: 0, total: presets().len() });
+        log.action("dpi", "DPI bypass on — en uygun method aranıyor");
+        self.handle = Some(std::thread::spawn(move || run_auto(&s, &st, &lg)));
+        self.stop = Some(stop);
+    }
+
+    /// Turn DPI bypass off and stop the engine.
+    pub fn stop(&mut self, log: &EventLog) {
+        if let Some(s) = self.stop.take() {
+            s.store(true, Ordering::Relaxed);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.state.set(Phase::Off);
+        log.action("dpi", "DPI bypass turned off");
+    }
+}
+
+/// Worker body: detect a working method, then hold it until stopped.
+fn run_auto(stop: &AtomicBool, state: &DpiState, log: &EventLog) {
+    if let Err(e) = detect_and_hold(stop, state, log) {
+        log.warn("dpi", format!("DPI bypass failed: {e}"));
+        state.set(Phase::Failed { msg: e.to_string() });
+    }
+}
+
+/// Try each method until one unblocks the canaries; then keep it running.
+fn detect_and_hold(stop: &AtomicBool, state: &DpiState, log: &EventLog) -> Result<()> {
+    if !cfg!(windows) {
+        return Err(anyhow!("DPI bypass is Windows-only (GoodbyeDPI/WinDivert)"));
+    }
+
+    let order = detection_order();
+    let total = order.len();
+    for (i, (name, args)) in order.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        state.set(Phase::Detecting { current: name.clone(), index: i + 1, total });
+        log.info("dpi", format!("method {}/{} deneniyor: {name} ({args})", i + 1, total));
+
+        let mut child = match spawn_engine(args) {
+            Ok(c) => c,
+            Err(e) => {
+                log.warn("dpi", format!("method {name} başlatılamadı: {e}"));
+                continue;
+            }
+        };
+
+        if sleep_or_stop(stop, INIT_WAIT) {
+            kill_engine(&mut child);
+            return Ok(());
+        }
+
+        if probe_ok() {
+            save_method_name(name);
+            state.set(Phase::Active { method: name.clone() });
+            log.action(
+                "dpi",
+                format!("method {name} çalıştı → siteler açıldı (kaydedildi, bundan sonra hep bu kullanılacak)"),
+            );
+            hold(stop, state, log, name, &mut child);
+            kill_engine(&mut child);
+            return Ok(());
+        }
+
+        log.info("dpi", format!("method {name} açamadı — sıradaki deneniyor"));
+        kill_engine(&mut child);
+    }
+    Err(anyhow!("hiçbir DPI methodu siteleri açamadı ({total} method denendi)"))
+}
+
+/// Detection order: the previously-saved winning method first (fast path), then
+/// every preset not already listed.
+fn detection_order() -> Vec<(String, String)> {
+    let all = presets();
+    let mut order: Vec<(String, String)> = Vec::new();
+    if let Some(saved) = saved_method_name() {
+        if let Some(p) = all.iter().find(|(n, _)| *n == saved) {
+            order.push(p.clone());
+        }
+    }
+    for p in &all {
+        if !order.iter().any(|(n, _)| n == &p.0) {
+            order.push(p.clone());
+        }
+    }
+    order
+}
+
+/// Keep the active engine up until stopped; if it dies on its own, report it.
+fn hold(stop: &AtomicBool, state: &DpiState, log: &EventLog, method: &str, child: &mut Child) {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            log.warn("dpi", format!("motor ({method}) beklenmedik şekilde durdu"));
+            state.set(Phase::Failed { msg: format!("{method} motoru durdu") });
+            return;
+        }
+        if sleep_or_stop(stop, Duration::from_secs(1)) {
+            return;
+        }
+    }
+}
+
+/// Sleep in short slices, returning `true` as soon as a stop is requested.
+fn sleep_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
+    let step = Duration::from_millis(200);
+    let mut left = dur;
+    while left > Duration::ZERO {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let nap = step.min(left);
+        std::thread::sleep(nap);
+        left = left.saturating_sub(nap);
+    }
+    stop.load(Ordering::Relaxed)
+}
+
+/// Kill a detection engine child quietly (no log line — detection is noisy
+/// enough; the public [`stop`] logs for deliberate user stops).
+fn kill_engine(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Do the blocked sites load right now? True only if every canary responds over
+/// HTTPS — an ISP DPI reset shows up as a transport error, not an HTTP status.
+pub fn probe_ok() -> bool {
+    CANARIES.iter().all(|h| reachable(h))
+}
+
+fn reachable(host: &str) -> bool {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(PROBE_TIMEOUT)
+        .timeout_read(PROBE_TIMEOUT)
+        .timeout_write(PROBE_TIMEOUT)
+        .build();
+    match agent.get(&format!("https://{host}/")).call() {
+        Ok(_) => true,
+        // A real HTTP response (even 403/404) means the connection got through.
+        Err(ureq::Error::Status(_, _)) => true,
+        // Transport error: reset / timeout / refused → still blocked.
+        Err(ureq::Error::Transport(_)) => false,
+    }
+}
+
+// --------------------------------------------------------- saved method
+
+/// File the winning method name is remembered in (under the shield state dir).
+fn method_file() -> PathBuf {
+    crate::service::state_dir().join("dpi_method.txt")
+}
+
+/// The method name detection settled on last time, if any.
+pub fn saved_method_name() -> Option<String> {
+    std::fs::read_to_string(method_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_method_name(name: &str) {
+    let f = method_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, name);
+}
+
+/// Forget the saved method so the next start re-detects from scratch.
+pub fn clear_saved_method() {
+    let _ = std::fs::remove_file(method_file());
 }
 
 /// The blacklisted (i.e. unblocked) domains currently configured.
@@ -175,6 +476,51 @@ mod tests {
     #[test]
     fn presets_never_empty() {
         assert!(!presets().is_empty());
+    }
+
+    #[test]
+    fn built_in_presets_cover_the_seven_turkey_methods() {
+        // The fallback set must carry all seven known methods, in case the
+        // shipped presets.txt is ever missing.
+        let d = default_presets();
+        assert_eq!(d.len(), 7, "expected 7 Turkey methods");
+        // Names are unique (detection de-dups on them).
+        let mut names: Vec<_> = d.iter().map(|(n, _)| n.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 7, "method names must be unique");
+        // Each carries real goodbyedpi args.
+        assert!(d.iter().all(|(_, a)| !a.trim().is_empty()));
+    }
+
+    #[test]
+    fn preset_args_keep_ipv6_colons() {
+        // presets.txt is "name:args" split on the FIRST colon only, so an IPv6
+        // DNS address in the args must survive intact.
+        let p = presets();
+        if let Some((_, args)) = p.iter().find(|(n, _)| n.contains("DNS")) {
+            assert!(args.contains("2a02:6b8::feed:0ff"), "IPv6 DNS arg was mangled: {args}");
+            assert!(args.contains("--dns-addr"));
+        }
+    }
+
+    #[test]
+    fn detection_order_has_no_duplicates() {
+        let order = detection_order();
+        let mut names: Vec<_> = order.iter().map(|(n, _)| n.clone()).collect();
+        let before = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(before, names.len(), "detection order must not repeat a method");
+        assert_eq!(before, presets().len());
+    }
+
+    #[test]
+    fn phase_tags_are_stable() {
+        assert_eq!(Phase::Off.tag(), "off");
+        assert_eq!(Phase::Detecting { current: "x".into(), index: 1, total: 7 }.tag(), "detecting");
+        assert_eq!(Phase::Active { method: "Mod5".into() }.tag(), "active");
+        assert_eq!(Phase::Failed { msg: "e".into() }.tag(), "failed");
     }
 
     #[test]

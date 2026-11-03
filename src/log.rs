@@ -61,6 +61,9 @@ pub struct EventLog {
     inner: Arc<Mutex<VecDeque<Event>>>,
     /// When true, events are also printed to stderr as they arrive (CLI mode).
     echo: bool,
+    /// When true, `Alert`/`Action` events also raise a desktop notification.
+    /// Only the resident background guard turns this on.
+    notify: bool,
     cap: usize,
 }
 
@@ -69,8 +72,16 @@ impl EventLog {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
             echo,
+            notify: false,
             cap: 5000,
         }
+    }
+
+    /// Turn desktop notifications on or off for this handle. Set before the
+    /// guard threads clone the handle so they inherit the choice.
+    pub fn with_desktop_alerts(mut self, on: bool) -> Self {
+        self.notify = on;
+        self
     }
 
     pub fn push(&self, severity: Severity, source: &str, message: impl Into<String>) {
@@ -82,6 +93,9 @@ impl EventLog {
         };
         if self.echo {
             eprintln!("{ev}");
+        }
+        if self.notify {
+            crate::notify::maybe_alert(&ev);
         }
         // A poisoned lock means another thread panicked while holding it; the
         // log is non-critical, so recover the guard and keep running.

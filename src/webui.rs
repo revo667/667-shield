@@ -13,7 +13,6 @@ use crate::{
     shell_integration, watchdog, ThreatDb,
 };
 use serde_json::{json, Value};
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -96,14 +95,14 @@ struct App {
     watchdog_autokill: bool,
     clipper: Guard,
     clipper_restore: bool,
-    dpi_child: Option<Child>,
+    dpi: dpi::DpiManager,
     quarantined: bool,
     slow: SlowStatus,
 }
 
 impl App {
-    fn new(echo_log: bool) -> Self {
-        let log = EventLog::new(echo_log);
+    fn new(echo_log: bool, notify_desktop: bool) -> Self {
+        let log = EventLog::new(echo_log).with_desktop_alerts(notify_desktop);
         let db = ThreatDb::embedded().unwrap_or_else(|_| ThreatDb {
             version: "none".into(),
             note: String::new(),
@@ -126,7 +125,7 @@ impl App {
             watchdog_autokill: false,
             clipper: Guard::default(),
             clipper_restore: true,
-            dpi_child: None,
+            dpi: dpi::DpiManager::default(),
             quarantined: false,
             slow: SlowStatus::read(),
         }
@@ -191,34 +190,12 @@ impl App {
         }
     }
 
-    fn dpi_running(&mut self) -> bool {
-        if let Some(c) = &mut self.dpi_child {
-            match c.try_wait() {
-                Ok(Some(_)) => {
-                    self.dpi_child = None;
-                    false
-                }
-                _ => true,
-            }
-        } else {
-            false
-        }
-    }
-
     fn dpi_start(&mut self) {
-        if self.dpi_running() {
-            return;
-        }
-        match dpi::start(dpi::DEFAULT_PRESET, &self.log) {
-            Ok(c) => self.dpi_child = Some(c),
-            Err(e) => self.log.warn("dpi", e.to_string()),
-        }
+        self.dpi.start(&self.log);
     }
 
     fn dpi_stop(&mut self) {
-        if let Some(mut c) = self.dpi_child.take() {
-            let _ = dpi::stop(&mut c, &self.log);
-        }
+        self.dpi.stop(&self.log);
     }
 
     fn panic_engage(&mut self) {
@@ -241,7 +218,7 @@ impl App {
 
     fn state_json(&mut self) -> Value {
         let rss = crate::process_rss_bytes().map(|b| b as f64 / 1048576.0).unwrap_or(0.0);
-        let dpi_running = self.dpi_running();
+        let dpi_phase = self.dpi.phase();
         if self.slow.at.elapsed() >= SLOW_STATUS_TTL {
             self.refresh_slow_status();
         }
@@ -291,7 +268,23 @@ impl App {
             "dpi": {
                 "supported": dpi_status.supported,
                 "files_present": dpi_status.files_present,
-                "running": dpi_running || dpi_status.running,
+                "on": self.dpi.is_on(),
+                "running": matches!(dpi_phase, dpi::Phase::Active { .. }),
+                "state": dpi_phase.tag(),
+                "detail": match &dpi_phase {
+                    dpi::Phase::Detecting { current, index, total } =>
+                        if current.is_empty() { format!("en uygun method aranıyor… ({index}/{total})") }
+                        else { format!("deneniyor: {current} ({index}/{total})") },
+                    dpi::Phase::Active { method } => format!("aktif method: {method}"),
+                    dpi::Phase::Failed { msg } => msg.clone(),
+                    dpi::Phase::Off => String::new(),
+                },
+                "method": match &dpi_phase {
+                    dpi::Phase::Active { method } => Some(method.clone()),
+                    _ => dpi::saved_method_name(),
+                },
+                "saved": dpi::saved_method_name(),
+                "methods": dpi::presets().into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
                 "engine": dpi::ENGINE,
                 "unblocks": dpi::UNBLOCKS,
             },
@@ -383,6 +376,10 @@ pub struct ServeOptions {
     pub start_guards: bool,
     /// Print events to the console as they happen.
     pub echo_log: bool,
+    /// Raise a desktop notification when the shield catches or acts on a
+    /// threat. The resident background guard turns this on; the foreground
+    /// dashboard leaves it off (the live log is already in view).
+    pub notify_desktop: bool,
 }
 
 /// Start the UI server and open it in the browser. Blocks until the process
@@ -396,7 +393,7 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut app = App::new(opts.echo_log);
+    let mut app = App::new(opts.echo_log, opts.notify_desktop);
     let token = new_token()?;
     let index_html = INDEX_HTML.replace(TOKEN_PLACEHOLDER, &token);
 

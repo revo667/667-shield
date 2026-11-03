@@ -1,8 +1,9 @@
 //! Windows Explorer right-click integration.
 //!
-//! Adds a "667 Shield: Derin Analiz" entry to the context menu of every file,
-//! which runs `shield667 inspect "<file>"` on the clicked file. Installed under
-//! HKCU (no administrator rights needed) and fully removable.
+//! Adds a "667 Shield ile Tara" entry to the context menu of every file (runs
+//! `shield667 inspect "<file>"`) and of folders (runs `shield667 scan
+//! "<folder>"`). Installed under HKCU (no administrator rights needed) and
+//! fully removable.
 //!
 //! Windows only; on other platforms the calls report that clearly.
 
@@ -12,8 +13,11 @@ use anyhow::{anyhow, Result};
 /// Registry key for the per-user "all files" context-menu verb.
 #[cfg(windows)]
 const VERB_KEY: &str = r"HKCU\Software\Classes\*\shell\667ShieldInspect";
+/// Registry key for the per-user folder context-menu verb.
+#[cfg(windows)]
+const DIR_VERB_KEY: &str = r"HKCU\Software\Classes\Directory\shell\667ShieldScan";
 #[cfg_attr(not(windows), allow(dead_code))]
-const MENU_LABEL: &str = "667 Shield: Derin Analiz";
+const MENU_LABEL: &str = "667 Shield ile Tara";
 
 #[derive(Debug, Clone, Default)]
 pub struct ShellStatus {
@@ -42,7 +46,7 @@ fn is_installed() -> bool {
     false
 }
 
-/// Install the context-menu entry pointing at this executable.
+/// Install the context-menu entries pointing at this executable.
 #[cfg(windows)]
 pub fn install(log: &EventLog) -> Result<()> {
     use std::process::Command;
@@ -50,19 +54,28 @@ pub fn install(log: &EventLog) -> Result<()> {
         .map_err(|e| anyhow!("cannot locate own executable: {e}"))?;
     let exe = exe.display().to_string();
     // Keep a console window open so the user can read the report.
-    let command = format!("cmd /k \"\"{exe}\" inspect \"%1\"\"");
-    let command_key = format!("{VERB_KEY}\\command");
+    let file_command = format!("cmd /k \"\"{exe}\" inspect \"%1\"\"");
+    let dir_command = format!("cmd /k \"\"{exe}\" scan \"%1\"\"");
 
     let reg_add = |args: &[&str]| -> bool {
         Command::new("reg").arg("add").args(args).output().map(|o| o.status.success()).unwrap_or(false)
     };
+
+    // Files: inspect the clicked file.
     if !reg_add(&[VERB_KEY, "/ve", "/d", MENU_LABEL, "/f"]) {
         return Err(anyhow!("failed to write {VERB_KEY}"));
     }
-    if !reg_add(&[&command_key, "/ve", "/d", &command, "/f"]) {
-        return Err(anyhow!("failed to write {command_key}"));
+    if !reg_add(&[&format!("{VERB_KEY}\\command"), "/ve", "/d", &file_command, "/f"]) {
+        return Err(anyhow!("failed to write {VERB_KEY}\\command"));
     }
-    log.action("shell", "installed Explorer right-click: Derin Analiz");
+    // Folders: deep-scan the clicked folder.
+    if !reg_add(&[DIR_VERB_KEY, "/ve", "/d", MENU_LABEL, "/f"]) {
+        return Err(anyhow!("failed to write {DIR_VERB_KEY}"));
+    }
+    if !reg_add(&[&format!("{DIR_VERB_KEY}\\command"), "/ve", "/d", &dir_command, "/f"]) {
+        return Err(anyhow!("failed to write {DIR_VERB_KEY}\\command"));
+    }
+    log.action("shell", "installed Explorer right-click: 667 Shield ile Tara");
     Ok(())
 }
 
@@ -72,21 +85,24 @@ pub fn install(log: &EventLog) -> Result<()> {
     Err(anyhow!("Explorer right-click integration runs on Windows only"))
 }
 
-/// Remove the context-menu entry.
+/// Remove the context-menu entries.
 #[cfg(windows)]
 pub fn uninstall(log: &EventLog) -> Result<()> {
     use std::process::Command;
-    let ok = Command::new("reg")
-        .args(["delete", VERB_KEY, "/f"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if ok {
+    let del = |key: &str| -> bool {
+        Command::new("reg")
+            .args(["delete", key, "/f"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    // Remove both verbs; a missing key is not an error (goal state reached).
+    let a = del(VERB_KEY);
+    let b = del(DIR_VERB_KEY);
+    if a || b {
         log.action("shell", "removed Explorer right-click integration");
-        Ok(())
-    } else {
-        Err(anyhow!("failed to remove context-menu entry"))
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]

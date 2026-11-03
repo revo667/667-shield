@@ -257,13 +257,14 @@ nav{display:flex; flex-direction:column; gap:2px}
       <div class="card">
         <div class="eyebrow">Erişim</div>
         <h3>DPI Bypass</h3>
-        <p class="hint">İnternet sağlayıcının engellediği sitelere erişmeni sağlar. Türkiye'deki ve yurt dışındaki kullanıcılar için Discord, Roblox ve Wattpad'e giriş.</p>
+        <p class="hint">İnternet sağlayıcının engellediği sitelere erişmeni sağlar. Türkiye'deki ve yurt dışındaki kullanıcılar için Discord, Roblox ve Wattpad'e giriş. Her operatörde aynı yöntem çalışmaz; başlatınca <b>7 yöntemi tek tek deneyip sende çalışanı otomatik bulur</b> ve bir daha hep onu kullanır.</p>
         <div class="unblocks" id="unblocks"></div>
         <div id="dpiBanner"></div>
         <div style="margin-top:18px; display:flex; gap:12px; align-items:center">
           <button class="btn primary" id="dpiBtn">Başlat</button>
           <span class="d" id="dpiMeta" style="color:var(--muted); font-size:12.5px"></span>
         </div>
+        <div id="dpiMethod" style="margin-top:10px; font-size:12.5px; color:var(--muted)"></div>
       </div>
     </section>
 
@@ -307,7 +308,7 @@ nav{display:flex; flex-direction:column; gap:2px}
           <button class="btn" id="dnsBtn">Sıfırla</button>
         </div>
         <div class="row">
-          <div class="meta"><div class="t">Explorer sağ-tık: Derin Analiz</div><div class="d" id="shellDesc">Bir dosyaya sağ tıklayınca "667 Shield: Derin Analiz" seçeneğini ekler. (Windows)</div></div>
+          <div class="meta"><div class="t">Explorer sağ-tık: 667 Shield ile Tara</div><div class="d" id="shellDesc">Dosya veya klasöre sağ tıklayınca "667 Shield ile Tara" seçeneğini ekler. (Windows)</div></div>
           <input type="checkbox" class="sw" id="shellSw">
         </div>
       </div>
@@ -424,10 +425,19 @@ function render(){
   else if(!s.dpi.files_present) db.innerHTML='<div class="banner warn">Motor dosyaları bulunamadı (vendor/goodbyedpi).</div>';
   else db.innerHTML='<div class="banner info">Motor: '+esc(s.dpi.engine)+'. Çalıştırmak için yönetici hakları gerekir (WinDivert sürücüsü).</div>';
   const dbtn=document.getElementById("dpiBtn");
-  dbtn.textContent=s.dpi.running?"Durdur":"Başlat";
-  dbtn.className="btn "+(s.dpi.running?"stop":"primary");
+  const dpiOn=s.dpi.on, detecting=s.dpi.state==="detecting";
+  dbtn.textContent=dpiOn?"Durdur":"Başlat";
+  dbtn.className="btn "+(dpiOn?"stop":"primary");
   dbtn.disabled=!s.dpi.supported||!s.dpi.files_present;
-  document.getElementById("dpiMeta").textContent=s.dpi.running?"DPI bypass aktif":"";
+  const dmeta=document.getElementById("dpiMeta");
+  dmeta.textContent=s.dpi.detail||"";
+  dmeta.style.color=s.dpi.state==="active"?"var(--safe)":s.dpi.state==="failed"?"var(--danger)":"var(--muted)";
+  const dm=document.getElementById("dpiMethod");
+  if(detecting) dm.innerHTML='<span style="color:var(--accent-2)">⟳ Yöntem aranıyor…</span>';
+  else if(s.dpi.state==="active") dm.innerHTML='Çalışan yöntem: <b style="color:var(--fg)">'+esc(s.dpi.method||"?")+'</b> — kaydedildi, bir daha hep bu kullanılacak.';
+  else if(s.dpi.state==="failed") dm.innerHTML='<span style="color:var(--danger)">Hiçbir yöntem siteleri açamadı.</span> Tekrar dene ya da yönetici olarak çalıştır.';
+  else if(s.dpi.saved) dm.innerHTML='Kayıtlı yöntem: <b style="color:var(--fg)">'+esc(s.dpi.saved)+'</b> (başlatınca önce bu denenir)';
+  else dm.textContent="";
 
   // response
   document.getElementById("quarState").textContent=s.quarantined?"● Sistem karantinada. Geri almak için tekrar tıkla.":"";
@@ -452,7 +462,7 @@ document.getElementById("shellSw").onchange=async e=>{await post("/api/shell",{a
 document.getElementById("freezeBtn").onclick=async()=>{const p=parseInt(document.getElementById("freezePid").value,10); if(p>0){await post("/api/freeze",{pid:p,action:"freeze"}); refresh();}};
 document.getElementById("resumeBtn").onclick=async()=>{const p=parseInt(document.getElementById("freezePid").value,10); if(p>0){await post("/api/freeze",{pid:p,action:"resume"}); refresh();}};
 document.getElementById("dnsBtn").onclick=async()=>{if(confirm("hosts dosyası sıfırlanacak. Devam?")){await post("/api/dns-reset",{}); refresh();}};
-document.getElementById("dpiBtn").onclick=async()=>{await post("/api/dpi",{action:STATE&&STATE.dpi.running?"stop":"start"}); refresh();};
+document.getElementById("dpiBtn").onclick=async()=>{await post("/api/dpi",{action:STATE&&STATE.dpi.on?"stop":"start"}); refresh();};
 document.getElementById("panicBtn").onclick=async()=>{if(STATE&&STATE.quarantined){await post("/api/panic",{action:"release"})}else{if(confirm("Karantina: internet kesilecek, tarayıcılar kapatılacak. Devam?")) await post("/api/panic",{action:"engage"})} refresh();};
 document.getElementById("quarBtn").onclick=()=>document.getElementById("panicBtn").onclick();
 document.getElementById("inspBtn").onclick=async()=>{

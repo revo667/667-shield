@@ -32,8 +32,13 @@ fn main() {
     };
 
     let code = match cmd {
+        "run" if has_flag(rest, "--resident") => cmd_resident(),
         "run" => cmd_run(args.is_empty()),
         "ui" => cmd_ui(),
+        "start" => cmd_service(shield667::service::start(&log)),
+        "stop" => cmd_service(shield667::service::stop(&log)),
+        "install" => cmd_service(shield667::service::install(&log)),
+        "uninstall" => cmd_service(shield667::service::uninstall(&log)),
         "status" => cmd_status(&db),
         "inspect" => cmd_inspect(rest),
         "scan" => cmd_scan(rest, &db, &log),
@@ -82,7 +87,7 @@ fn banner() {
 /// started with no arguments, as by a double-click: then the console window
 /// closes as soon as we exit, so an error waits for Enter to stay readable.
 fn cmd_run(launched_bare: bool) -> i32 {
-    let opts = shield667::webui::ServeOptions { open_browser: true, start_guards: true, echo_log: true };
+    let opts = shield667::webui::ServeOptions { open_browser: true, start_guards: true, echo_log: true, notify_desktop: false };
     match shield667::webui::serve(opts) {
         Ok(()) => 0,
         Err(e) => {
@@ -97,11 +102,35 @@ fn cmd_run(launched_bare: bool) -> i32 {
 }
 
 fn cmd_ui() -> i32 {
-    let opts = shield667::webui::ServeOptions { open_browser: true, start_guards: false, echo_log: false };
+    let opts = shield667::webui::ServeOptions { open_browser: true, start_guards: false, echo_log: false, notify_desktop: false };
     match shield667::webui::serve(opts) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("UI failed: {e:#}");
+            1
+        }
+    }
+}
+
+/// The resident background guard: headless protection + dashboard, with desktop
+/// notifications on. Launched detached by `start` and by the logon autostart;
+/// not meant to be run directly in a terminal (use `run` for that).
+fn cmd_resident() -> i32 {
+    match shield667::service::run_resident() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("667 Shield resident could not start: {e:#}");
+            1
+        }
+    }
+}
+
+/// Report the result of a service command (start/stop/install/uninstall).
+fn cmd_service(r: anyhow::Result<()>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e:#}");
             1
         }
     }
@@ -446,6 +475,12 @@ usage: shield667 [command] [args]
   (no command) / run         start background protection and open the dashboard
                              (watchdog, Browser Shield, clipboard guard)
   ui                         open the dashboard only, all guards off
+
+background service (keeps running after this window closes)
+  start                      start protection in the background (detached)
+  stop                       stop the background protection
+  install                    auto-start on login + right-click "667 Shield ile Tara"
+  uninstall                  remove auto-start and the right-click menu
 
 inspection & detection
   status                     overview: signatures, hosts, browsers, live threats
