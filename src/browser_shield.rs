@@ -141,42 +141,82 @@ pub fn is_legitimate(
 /// Decides whether a process touching a secret file is the browser itself or a
 /// protected OS daemon.
 ///
-/// On macOS, when the browser's signing Team IDs are known, trust comes from
-/// the running process's code signature; verdicts are cached per process
-/// instance, so the browser's long-lived processes are checked once rather than
-/// on every access. Elsewhere it falls back to [`is_legitimate`].
+/// On macOS, when signing Team IDs are known, trust comes from the running
+/// process's code signature; verdicts are cached per process instance, so a
+/// browser's long-lived processes are checked once rather than on every
+/// access. The trusted-signer set includes this browser's own Team IDs **and
+/// every other installed browser's** — otherwise legitimate cross-browser
+/// import flows (Zen reading Chrome's `Local State` on first run, Edge
+/// migrating Chrome bookmarks, etc.) would be mistaken for a stealer and
+/// frozen. Elsewhere it falls back to [`is_legitimate`].
 pub struct Trust {
     browser: Installed,
     browser_roots: Vec<PathBuf>,
     daemon_roots: Vec<PathBuf>,
+    /// Union of this browser's Team IDs and every peer browser's Team IDs.
+    /// Any process signed by one of these is a browser, not a stealer.
+    #[cfg(target_os = "macos")]
+    trusted_team_ids: Vec<String>,
     #[cfg(target_os = "macos")]
     cache: std::collections::HashMap<(u32, PathBuf), bool>,
 }
 
 impl Trust {
+    /// A guard that trusts only this one browser's signers. Prefer
+    /// [`Trust::with_peers`] in production so other installed browsers (which
+    /// legitimately read each other's profile files during import) are not
+    /// mistaken for stealers.
     pub fn new(browser: &Installed) -> Self {
+        Self::with_peers(browser, std::slice::from_ref(browser))
+    }
+
+    /// A guard whose trusted-signer set is the union of `browser`'s Team IDs
+    /// and every entry in `peers` (typically every installed browser,
+    /// including `browser` itself — duplicates are dropped).
+    pub fn with_peers(browser: &Installed, peers: &[Installed]) -> Self {
+        #[cfg(target_os = "macos")]
+        let trusted_team_ids: Vec<String> = {
+            let mut ids: Vec<String> = Vec::new();
+            for t in &browser.team_ids {
+                if !ids.contains(t) {
+                    ids.push(t.clone());
+                }
+            }
+            for p in peers {
+                for t in &p.team_ids {
+                    if !ids.contains(t) {
+                        ids.push(t.clone());
+                    }
+                }
+            }
+            ids
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = peers;
         Self {
             browser: browser.clone(),
             browser_roots: browser_install_roots(),
             daemon_roots: os_daemon_roots(),
             #[cfg(target_os = "macos")]
+            trusted_team_ids,
+            #[cfg(target_os = "macos")]
             cache: std::collections::HashMap::new(),
         }
     }
 
-    /// Is `pid` (process `name`, running `exe`) the browser or an OS daemon?
-    /// Without a known executable it is never trusted.
+    /// Is `pid` (process `name`, running `exe`) a trusted browser or an OS
+    /// daemon? Without a known executable it is never trusted.
     pub fn is_trusted(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> bool {
         let Some(exe) = exe else { return false };
         if self.daemon_roots.iter().any(|r| exe.starts_with(r)) {
             return true;
         }
         #[cfg(target_os = "macos")]
-        if !self.browser.team_ids.is_empty() {
+        if !self.trusted_team_ids.is_empty() {
             if self.cache.len() > 4096 {
                 self.cache.clear();
             }
-            let team_ids = &self.browser.team_ids;
+            let team_ids = &self.trusted_team_ids;
             return *self
                 .cache
                 .entry((pid, exe.to_path_buf()))
@@ -187,14 +227,15 @@ impl Trust {
     }
 
     /// Live-event variant: the kernel already reported the signer's Team ID,
-    /// so code from any other team is rejected without running `codesign`.
+    /// so code from any team outside the trusted set is rejected without
+    /// running `codesign`.
     #[cfg(target_os = "macos")]
     pub fn is_trusted_event(&mut self, ev: &crate::eslog::FileEvent) -> bool {
         let exe = ev.exe.as_deref().map(Path::new);
         if exe.is_some_and(|e| self.daemon_roots.iter().any(|r| e.starts_with(r))) {
             return true;
         }
-        let ids = &self.browser.team_ids;
+        let ids = &self.trusted_team_ids;
         if !ids.is_empty() && !ev.team_id.as_ref().is_some_and(|t| ids.contains(t)) {
             return false;
         }
@@ -347,11 +388,12 @@ pub fn run_all(
             ),
         }
     }
+    let all = Arc::new(browsers.clone());
     let loops: Vec<_> = browsers
         .into_iter()
         .map(|b| {
-            let (log, stop) = (log.clone(), stop.clone());
-            std::thread::spawn(move || poll(&b, armed, &log, period, &stop))
+            let (log, stop, peers) = (log.clone(), stop.clone(), all.clone());
+            std::thread::spawn(move || poll(&b, &peers, armed, &log, period, &stop))
         })
         .collect();
     for l in loops {
@@ -360,10 +402,12 @@ pub fn run_all(
     log.info("browser-shield", format!("stopped guarding {names}"));
 }
 
-/// The polling guard for one browser.
-fn poll(browser: &Installed, armed: bool, log: &EventLog, period: Duration, stop: &AtomicBool) {
+/// The polling guard for one browser. `peers` is every installed browser
+/// (including `browser` itself) so a signed peer browser reading this
+/// browser's files during a legit import flow is not treated as a stealer.
+fn poll(browser: &Installed, peers: &[Installed], armed: bool, log: &EventLog, period: Duration, stop: &AtomicBool) {
     let self_pid = std::process::id();
-    let mut trust = Trust::new(browser);
+    let mut trust = Trust::with_peers(browser, peers);
     let mut sys = System::new();
     while !stop.load(Ordering::Relaxed) {
         for access in scan(browser, &mut trust, &mut sys, self_pid, log) {
@@ -434,11 +478,14 @@ fn run_live(browsers: &[Installed], armed: bool, log: &EventLog, stop: &Arc<Atom
         .find_map(|b| b.secret_files.first())
         .cloned()
         .ok_or("no secret files to watch")?;
-    // Each browser's secret paths with its own trust rules: Firefox reading
-    // Zen's cookies is just as suspicious as anything else reading them.
+    // Each browser's secret paths with its own trust rules. Trust includes
+    // every installed browser's signer, so one browser legitimately reading
+    // another's profile (Zen/Firefox importing Chrome data, Edge importing
+    // Chrome bookmarks, …) is not frozen — but unsigned or non-browser code
+    // reading the same path is.
     let mut guarded: Vec<(Vec<String>, Trust)> = browsers
         .iter()
-        .map(|b| (b.secret_files.iter().map(|f| f.display().to_string()).collect(), Trust::new(b)))
+        .map(|b| (b.secret_files.iter().map(|f| f.display().to_string()).collect(), Trust::with_peers(b, browsers)))
         .collect();
     let mut needles: Vec<String> = browsers
         .iter()
@@ -601,6 +648,36 @@ mod tests {
         assert!(!trust.is_trusted_event(&ev));
         let unsigned = crate::eslog::FileEvent { team_id: None, ..ev };
         assert!(!trust.is_trusted_event(&unsigned));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn peer_browsers_are_trusted_cross_profile() {
+        // Chrome is being guarded; Zen is also installed on the machine.
+        // Zen opening Chrome's Local State (import on first run) MUST NOT be
+        // treated as a stealer — that was the original false-positive.
+        let mut chrome_b = chrome();
+        chrome_b.team_ids = vec!["EQHXZ8M8AV".into()];
+        let mut zen = chrome();
+        zen.name = "Zen Browser".into();
+        zen.team_ids = vec!["9V5K9TP787".into()];
+
+        let mut trust = Trust::with_peers(&chrome_b, &[chrome_b.clone(), zen.clone()]);
+        let zen_ev = crate::eslog::FileEvent {
+            kind: "open".into(),
+            path: "/Users/_/Library/Application Support/Google/Chrome/Local State".into(),
+            pid: 9151,
+            ppid: Some(1),
+            exe: Some("/Applications/Zen.app/Contents/MacOS/zen".into()),
+            team_id: Some("9V5K9TP787".into()),
+            signing_id: None,
+            platform_binary: false,
+        };
+        assert!(trust.is_trusted_event(&zen_ev), "peer browser must be trusted");
+
+        // Unknown signer touching Chrome's files is still rejected.
+        let bad = crate::eslog::FileEvent { team_id: Some("ZZZZZZZZZZ".into()), ..zen_ev };
+        assert!(!trust.is_trusted_event(&bad));
     }
 
     #[cfg(target_os = "macos")]
