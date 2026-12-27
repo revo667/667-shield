@@ -41,6 +41,7 @@ pub mod threat_db;
 pub mod watchdog;
 pub mod webhook;
 pub mod webui;
+pub mod winaudit;
 
 pub use log::{EventLog, Severity};
 pub use threat_db::ThreatDb;
