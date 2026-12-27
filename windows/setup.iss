@@ -91,31 +91,21 @@ end;
 
 procedure InstallResident;
 var
-  Service, Folder, Definition, Principal, Settings, Trigger, Action, Job: Variant;
-  Account: String;
+  Tool, Args: String;
+  Code: Integer;
 begin
-  Service := Scheduler;
-  Folder := Service.GetFolder('\');
-  Account := Service.ConnectedDomain + '\' + Service.ConnectedUser;
-  Definition := Service.NewTask(0);
-  Principal := Definition.Principal;
-  Settings := Definition.Settings;
-  Principal.UserId := Account;
-  Principal.LogonType := 3; { interactive token }
-  Principal.RunLevel := 1;   { highest available }
-  Settings.DisallowStartIfOnBatteries := False;
-  Settings.StopIfGoingOnBatteries := False;
-  Settings.ExecutionTimeLimit := 'PT0S';
-  Settings.MultipleInstances := 2; { ignore duplicate starts }
-  Trigger := Definition.Triggers.Create(9); { logon }
-  Trigger.UserId := Account;
-  Action := Definition.Actions.Create(0);
-  Action.Path := ExpandConstant('{app}\shield667.exe');
-  Action.WorkingDirectory := ExpandConstant('{app}');
-  Action.Arguments := 'run --resident';
-  { Create a fresh task instead of inheriting an old task's permissions. }
-  Job := Folder.RegisterTaskDefinition(ResidentName, Definition, 2, Account, '', 3);
-  Job.Run('');
+  Tool := ExpandConstant('{sys}\schtasks.exe');
+  { The task runs as the interactive account that approved installation.
+    Preserve the inner quotes around the path with spaces. }
+  Args := '/Create /TN "667 Shield" /SC ONLOGON /RL HIGHEST /IT /TR "\"' +
+    ExpandConstant('{app}\shield667.exe') + '\" run --resident"';
+  Log('Registering task: ' + Args);
+  if not Exec(Tool, Args, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code)
+     or (Code <> 0) then
+    RaiseException(Format('Başlangıç görevi oluşturulamadı (%d).', [Code]));
+  if not Exec(Tool, '/Run /TN "667 Shield"', ExpandConstant('{sys}'),
+              SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    RaiseException(Format('Başlangıç görevi çalıştırılamadı (%d).', [Code]));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

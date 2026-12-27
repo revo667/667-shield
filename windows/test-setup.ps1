@@ -18,6 +18,9 @@ function Invoke-Setup([string]$File, [string]$LogName) {
 }
 try {
     Invoke-Setup (Resolve-Path 'dist/667-Shield-Setup.exe').Path 'install.log'
+    if (Select-String -Quiet -SimpleMatch 'raised an exception' "$env:RUNNER_TEMP/install.log") {
+        throw 'Setup reported an exception'
+    }
     if (!(Test-Path "$root\667 Shield.exe")) { throw 'Desktop executable missing' }
     # Read the scheduler's native values; CIM may expose RunLevel as a number.
     $service = New-Object -ComObject Schedule.Service
@@ -26,7 +29,7 @@ try {
     $action = $task.Definition.Actions.Item(1)
     $level = $task.Definition.Principal.RunLevel
     Write-Host "Level $level, action $($action.Path), arguments $($action.Arguments), state $($task.State)"
-    if ($level -ne 1 -or $action.Path -ne "$root\shield667.exe" -or
+    if ($level -ne 1 -or $action.Path.Trim('"') -ne "$root\shield667.exe" -or
         $action.Arguments -ne 'run --resident') { throw 'Unexpected task configuration' }
 } catch {
     Get-Content "$env:RUNNER_TEMP/install.log" -Tail 36
