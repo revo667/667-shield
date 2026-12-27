@@ -69,6 +69,13 @@ pub fn run_resident() -> Result<()> {
         println!("667 Shield zaten çalışıyor.");
         return Ok(());
     }
+    #[cfg(windows)]
+    let pf = if crate::platform::is_elevated() {
+        crate::winaudit::protected_state_dir()?.join("resident.pid")
+    } else {
+        pid_file()
+    };
+    #[cfg(not(windows))]
     let pf = pid_file();
     if let Some(dir) = pf.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -106,6 +113,13 @@ pub fn start(log: &EventLog) -> Result<()> {
 
 /// Stop a background resident started earlier.
 pub fn stop(log: &EventLog) -> Result<()> {
+    #[cfg(windows)]
+    let pf = if crate::platform::is_elevated() {
+        crate::winaudit::protected_state_dir()?.join("resident.pid")
+    } else {
+        pid_file()
+    };
+    #[cfg(not(windows))]
     let pf = pid_file();
     let pid = std::fs::read_to_string(&pf)
         .ok()
@@ -173,7 +187,7 @@ pub fn uninstall(log: &EventLog) -> Result<()> {
 /// Put back the Windows audit settings that live monitoring changed. Comes last
 /// because it needs administrator rights, which the rest does not.
 #[cfg(windows)]
-fn restore_audit(log: &EventLog) -> Result<()> {
+pub fn restore_audit(log: &EventLog) -> Result<()> {
     // Nothing to undo if live monitoring never ran. Asking for the protected
     // folder would create it.
     let used = crate::trusted::list_path().is_some_and(|p| p.parent().is_some_and(|dir| dir.exists()));
@@ -201,7 +215,7 @@ fn install_autostart(log: &EventLog) -> Result<()> {
     let exe = std::env::current_exe().context("kendi exe yolu bulunamadı")?;
     // schtasks takes the program and its arguments as one /tr string.
     let tr = format!("\"{}\" run --resident", exe.display());
-    let out = Command::new("schtasks")
+    let out = Command::new(crate::platform::system_tool(r"schtasks"))
         .args([
             "/create", "/tn", TASK_NAME, "/tr", &tr, "/sc", "onlogon", "/rl", "limited", "/f",
         ])
@@ -219,7 +233,7 @@ fn install_autostart(log: &EventLog) -> Result<()> {
 /// Remove the logon auto-start entry.
 #[cfg(windows)]
 fn uninstall_autostart(log: &EventLog) -> Result<()> {
-    let out = Command::new("schtasks")
+    let out = Command::new(crate::platform::system_tool(r"schtasks"))
         .args(["/delete", "/tn", TASK_NAME, "/f"])
         .output()
         .context("schtasks çalıştırılamadı")?;
@@ -233,7 +247,7 @@ fn uninstall_autostart(log: &EventLog) -> Result<()> {
 /// Is logon auto-start currently installed?
 #[cfg(windows)]
 pub fn autostart_installed() -> bool {
-    Command::new("schtasks")
+    Command::new(crate::platform::system_tool(r"schtasks"))
         .args(["/query", "/tn", TASK_NAME])
         .output()
         .map(|o| o.status.success())
@@ -602,7 +616,7 @@ fn detach(cmd: &mut Command) {
 /// Terminate a process by PID using the platform's own tool (no extra crate).
 #[cfg(windows)]
 fn kill_pid(pid: u32) -> Result<()> {
-    let out = Command::new("taskkill")
+    let out = Command::new(crate::platform::system_tool(r"taskkill"))
         .args(["/PID", &pid.to_string(), "/F"])
         .output()
         .context("taskkill çalıştırılamadı")?;

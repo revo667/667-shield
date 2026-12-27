@@ -34,7 +34,7 @@ pub fn status() -> ShellStatus {
 
 #[cfg(windows)]
 fn is_installed() -> bool {
-    std::process::Command::new("reg")
+    std::process::Command::new(crate::platform::system_tool(r"reg"))
         .args(["query", VERB_KEY])
         .output()
         .map(|o| o.status.success())
@@ -58,7 +58,7 @@ pub fn install(log: &EventLog) -> Result<()> {
     let dir_command = format!("cmd /k \"\"{exe}\" scan \"%1\"\"");
 
     let reg_add = |args: &[&str]| -> bool {
-        Command::new("reg").arg("add").args(args).output().map(|o| o.status.success()).unwrap_or(false)
+        Command::new(crate::platform::system_tool(r"reg")).arg("add").args(args).output().map(|o| o.status.success()).unwrap_or(false)
     };
 
     // Files: inspect the clicked file.
@@ -90,7 +90,7 @@ pub fn install(log: &EventLog) -> Result<()> {
 pub fn uninstall(log: &EventLog) -> Result<()> {
     use std::process::Command;
     let del = |key: &str| -> bool {
-        Command::new("reg")
+        Command::new(crate::platform::system_tool(r"reg"))
             .args(["delete", key, "/f"])
             .output()
             .map(|o| o.status.success())

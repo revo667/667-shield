@@ -1174,10 +1174,35 @@ mod win {
 
 // --------------------------------------------------------------------- helper
 
+/// Resolve built-in tools independently of the executable directory and PATH.
+/// An embedded NUL forces CreateProcess to fail even if the lookup failed.
+#[cfg(windows)]
+pub fn system_tool(name: &str) -> PathBuf {
+    use windows_sys::Win32::UI::Shell::FOLDERID_System;
+    let base = PathBuf::from(crate::browser_shield::known_folder(&FOLDERID_System));
+    if !base.is_absolute() || !Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return PathBuf::from("\0");
+    }
+    base.join(name).with_extension("exe")
+}
+
+#[cfg(windows)]
+#[test]
+fn system_tools_are_absolute_and_cannot_escape() {
+    assert!(system_tool("netsh").is_absolute());
+    assert!(system_tool(r"WindowsPowerShell\v1.0\powershell").is_file());
+    assert_eq!(system_tool(r"..\foo"), PathBuf::from("\0"));
+    assert_eq!(system_tool(r"C:\foo"), PathBuf::from("\0"));
+}
+
 /// Run a system command, logging the invocation and surfacing non-zero exits.
 fn run(cmd: &str, args: &[&str], log: &EventLog) -> Result<()> {
     log.info("platform", format!("$ {cmd} {}", args.join(" ")));
-    let out = Command::new(cmd)
+    #[cfg(windows)]
+    let program = system_tool(cmd);
+    #[cfg(not(windows))]
+    let program = cmd;
+    let out = Command::new(program)
         .args(args)
         .output()
         .map_err(|e| anyhow!("failed to launch {cmd}: {e}"))?;

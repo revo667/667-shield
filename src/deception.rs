@@ -60,7 +60,7 @@ pub fn status() -> DeceptionStatus {
 
 #[cfg(windows)]
 fn is_active() -> bool {
-    std::process::Command::new("reg")
+    std::process::Command::new(crate::platform::system_tool(r"reg"))
         .args(["query", SENTINEL_KEY, "/v", SENTINEL_NAME])
         .output()
         .map(|o| o.status.success())
@@ -109,7 +109,7 @@ fn parse_reg_sz(output: &str, name: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn reg_ok(args: &[&str]) -> bool {
-    std::process::Command::new("reg")
+    std::process::Command::new(crate::platform::system_tool(r"reg"))
         .args(args)
         .output()
         .map(|o| o.status.success())
@@ -118,7 +118,7 @@ fn reg_ok(args: &[&str]) -> bool {
 
 #[cfg(windows)]
 fn reg_query_sz(key: &str, name: &str) -> Option<String> {
-    let out = std::process::Command::new("reg").args(["query", key, "/v", name]).output().ok()?;
+    let out = std::process::Command::new(crate::platform::system_tool(r"reg")).args(["query", key, "/v", name]).output().ok()?;
     if !out.status.success() {
         return None;
     }

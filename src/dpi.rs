@@ -61,6 +61,11 @@ pub struct DpiStatus {
 /// Locate the vendored engine directory, trying locations relative to the
 /// executable first (release layout) then the working dir (dev).
 pub fn vendor_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if crate::platform::is_elevated() {
+        let dir = std::env::current_exe().ok()?.parent()?.join("vendor/goodbyedpi");
+        return dir.is_dir().then_some(dir);
+    }
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -104,13 +109,64 @@ pub fn status() -> DpiStatus {
     }
 }
 
+// Pin every executable component of the shipped release, including the driver.
+// Hash the bytes we copy, so swapping a source after the check has no effect.
+#[cfg(any(windows, test))]
+const COMPONENTS: [(&str, &str); 3] = [
+    ("goodbyedpi.exe", "331ac6c1d22ba5a0a217f3f27d0d823051869cafc8b8ef7f2002fa2accebc74e"),
+    ("WinDivert.dll", "a97859785a2df1d4462e7d48d33ccbd89fedd40dac4970f4afd89e63f59ee1ec"),
+    ("WinDivert64.sys", "53ab28ec00be6e6f8aefa9ee76fc2735e94d7f3f9dbc06eb2b7ac8cd3084a6af"),
+];
+
+#[cfg(any(windows, test))]
+fn verified_component(file: &std::path::Path, expected: &str) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?.take(1024 * 1024).read_to_end(&mut bytes)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        return Err(anyhow!("DPI dosyası doğrulanamadı: {}", file.display()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn protected_engine() -> Result<PathBuf> {
+    use crate::winaudit::{protect_state_dir, protected_state_dir};
+    use std::io::Write;
+    if !crate::platform::is_elevated() {
+        return Err(anyhow!("DPI için yönetici yetkisi gerekiyor"));
+    }
+    let src = vendor_dir().ok_or_else(|| anyhow!("vendor/goodbyedpi bulunamadı"))?.join("x86_64");
+    let dir = protected_state_dir()?.join("goodbyedpi-0.2.2");
+    protect_state_dir(&dir)?;
+    protect_state_dir(&dir.join("x86_64"))?;
+    let install = |path: PathBuf, data: &[u8]| -> Result<()> {
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => file.write_all(data)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&path)? != data {
+                    return Err(anyhow!("DPI dosyası değişmiş: {}", path.display()));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    };
+    for (name, hash) in COMPONENTS {
+        install(dir.join("x86_64").join(name), &verified_component(&src.join(name), hash)?)?;
+    }
+    install(dir.join("blacklist.txt"), include_bytes!("../vendor/goodbyedpi/blacklist.txt"))?;
+    Ok(dir)
+}
+
 /// Launch the engine with the given preset args (plus our blacklist). No
 /// logging — detection calls this many times; [`start`] wraps it with logs for
 /// a single deliberate launch. Requires administrator rights (WinDivert).
 #[cfg(windows)]
 fn spawn_engine(preset: &str) -> Result<Child> {
     use std::process::Command;
-    let dir = vendor_dir().ok_or_else(|| anyhow!("vendored GoodbyeDPI engine not found"))?;
+    let dir = protected_engine()?;
     let exe = engine_exe(&dir);
     if !exe.exists() {
         return Err(anyhow!("engine missing at {}", exe.display()));
@@ -163,6 +219,10 @@ pub fn stop(child: &mut std::process::Child, log: &EventLog) -> Result<()> {
 
 /// Read available preset names from the vendored presets.txt (name:args lines).
 pub fn presets() -> Vec<(String, String)> {
+    #[cfg(windows)]
+    if crate::platform::is_elevated() {
+        return default_presets();
+    }
     let Some(dir) = vendor_dir() else { return default_presets() };
     match std::fs::read_to_string(dir.join("presets.txt")) {
         Ok(s) => {
@@ -423,20 +483,24 @@ fn reachable(host: &str) -> bool {
 // --------------------------------------------------------- saved method
 
 /// File the winning method name is remembered in (under the shield state dir).
-fn method_file() -> PathBuf {
-    crate::service::state_dir().join("dpi_method.txt")
+fn method_file() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if crate::platform::is_elevated() {
+        return Some(crate::winaudit::protected_state_dir().ok()?.join("dpi_method.txt"));
+    }
+    Some(crate::service::state_dir().join("dpi_method.txt"))
 }
 
 /// The method name detection settled on last time, if any.
 pub fn saved_method_name() -> Option<String> {
-    std::fs::read_to_string(method_file())
+    std::fs::read_to_string(method_file()?)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
 fn save_method_name(name: &str) {
-    let f = method_file();
+    let Some(f) = method_file() else { return };
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -445,7 +509,9 @@ fn save_method_name(name: &str) {
 
 /// Forget the saved method so the next start re-detects from scratch.
 pub fn clear_saved_method() {
-    let _ = std::fs::remove_file(method_file());
+    if let Some(f) = method_file() {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 /// The blacklisted (i.e. unblocked) domains currently configured.
@@ -459,6 +525,15 @@ pub fn blacklist_domains() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_components_match_the_release_and_reject_changes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/goodbyedpi/x86_64");
+        for (name, hash) in COMPONENTS {
+            assert!(verified_component(&dir.join(name), hash).is_ok());
+            assert!(verified_component(&dir.join("../blacklist.txt"), hash).is_err());
+        }
+    }
 
     #[test]
     fn vendor_files_are_found_in_dev() {

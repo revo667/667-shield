@@ -30,6 +30,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish desktop application
+        run: dotnet publish windows/Desktop -c Release -r win-x64 --self-contained true -o dist/shield667
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -63,7 +70,7 @@ jobs:
           Copy-Item target/release/shield667.exe $out
           Copy-Item -Recurse vendor/goodbyedpi "$out/vendor/"
           Copy-Item LICENSE $out
-          foreach ($f in "shield667.exe", "vendor/goodbyedpi/blacklist.txt", "vendor/goodbyedpi/x86_64/goodbyedpi.exe") {
+          foreach ($f in "667 Shield.exe", "shield667.exe", "vendor/goodbyedpi/blacklist.txt", "vendor/goodbyedpi/x86_64/goodbyedpi.exe") {
             if (-not (Test-Path "$out/$f")) { throw "bundle is missing $f" }
           }
           Get-ChildItem -Recurse $out | Select-Object FullName, Length
@@ -72,6 +79,19 @@ jobs:
         with:
           name: shield667-windows-x86_64
           path: dist/shield667/
+          if-no-files-found: error
+
+      - name: Compile Windows installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc windows/setup.iss
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shield667-installer
+          path: dist/667-Shield-Setup.exe
           if-no-files-found: error
 
   release:

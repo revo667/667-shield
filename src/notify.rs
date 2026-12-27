@@ -112,7 +112,7 @@ fn build_command(title: &str, body: &str) -> Option<std::process::Command> {
         // Windows 10/11 toast via the built-in WinRT API, driven through a
         // one-shot hidden PowerShell. No external module required.
         let script = win_toast_script(title, body);
-        let mut c = Command::new("powershell");
+        let mut c = Command::new(crate::platform::system_tool(r"WindowsPowerShell\v1.0\powershell"));
         c.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"])
             .arg(script);
         // CREATE_NO_WINDOW: never flash a console. (0x08000000)

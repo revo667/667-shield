@@ -20,6 +20,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 
+#[cfg(windows)]
+mod approval;
+#[cfg(windows)]
+pub use approval::approve;
+
 const INDEX_HTML: &str = include_str!("webui_index.html");
 /// Replaced in [`INDEX_HTML`] with the per-run session token.
 const TOKEN_PLACEHOLDER: &str = "__SHIELD_TOKEN__";
@@ -550,6 +555,8 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
         open_browser(&url);
     }
 
+    #[cfg(windows)]
+    let mut pending = None;
     for mut req in server.incoming_requests() {
         let method = req.method().clone();
         let raw = req.url().to_string();
@@ -569,6 +576,23 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
             continue;
         }
 
+        let b = if method == Method::Post { body_json(&mut req) } else { Value::Null };
+        #[cfg(windows)]
+        if method == Method::Post && path != "/api/select" && platform::is_elevated() {
+            let id = header_value(&req, "x-shield-approval");
+            match approval::check(&mut pending, &path, &b, id) {
+                Ok(None) => {}
+                result => {
+                    let msg = match result {
+                        Ok(Some(v)) => v,
+                        Err(e) => json!({"ok":false, "error":e.to_string()}),
+                        _ => unreachable!(),
+                    };
+                    let _ = req.respond(json_response(&msg));
+                    continue;
+                }
+            }
+        }
         let resp = match (&method, path.as_str()) {
             (Method::Get, "/") | (Method::Get, "/index.html") => {
                 let h = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
@@ -579,7 +603,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
             }
             (Method::Get, "/api/state") => json_response(&app.state_json()),
             (Method::Post, "/api/select") => {
-                let b = body_json(&mut req);
                 if let Some(i) = b.get("index").and_then(|v| v.as_u64()) {
                     if (i as usize) < app.browsers.len() {
                         app.selected = i as usize;
@@ -588,7 +611,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/guard") => {
-                let b = body_json(&mut req);
                 let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 match name {
                     "shield" => {
@@ -648,7 +670,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/dpi") => {
-                let b = body_json(&mut req);
                 match b.get("action").and_then(|v| v.as_str()) {
                     Some("start") => app.dpi_start(),
                     Some("stop") => app.dpi_stop(),
@@ -658,7 +679,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/freeze") => {
-                let b = body_json(&mut req);
                 let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("freeze");
                 if let Some(pid) = b.get("pid").and_then(|v| v.as_u64()) {
                     let pid = pid as u32;
@@ -681,11 +701,9 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/incident") => {
-                let b = body_json(&mut req);
                 json_response(&incident_action(&b, incident::shared(), &app.log))
             }
             (Method::Post, "/api/shell") => {
-                let b = body_json(&mut req);
                 let r = match b.get("action").and_then(|v| v.as_str()) {
                     Some("install") => shell_integration::install(&app.log),
                     Some("uninstall") => shell_integration::uninstall(&app.log),
@@ -711,7 +729,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/panic") => {
-                let b = body_json(&mut req);
                 match b.get("action").and_then(|v| v.as_str()) {
                     Some("engage") => app.panic_engage(),
                     Some("release") => app.panic_release(),
@@ -720,7 +737,6 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 json_response(&json!({"ok": true}))
             }
             (Method::Post, "/api/inspect") => {
-                let b = body_json(&mut req);
                 let path = b.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let v = match inspector::inspect(std::path::Path::new(path)) {
                     Ok(r) => {
@@ -757,7 +773,7 @@ fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(windows)]
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let _ = Command::new(platform::system_tool("cmd")).args(["/C", "start", "", url]).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(url).spawn();
 }

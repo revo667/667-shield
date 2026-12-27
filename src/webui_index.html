@@ -353,7 +353,32 @@ function go(id){
 // Per-run session token, filled in by the shield when it serves this page.
 const TOKEN="__SHIELD_TOKEN__";
 async function api(path,opts){opts=opts||{};opts.headers=Object.assign({"x-shield-token":TOKEN},opts.headers);const r=await fetch(path,opts);return r.ok?r.json():null}
-async function post(path,body){return api(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})})}
+async function post(path,body){
+  const opts={method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})};
+  const result=await api(path,opts);
+  if(!result?.approval)return result;
+  const id=result.approval, bridge=window.chrome?.webview;
+  let ok=false;
+  if(bridge){
+    ok=await new Promise(resolve=>{
+      const finish=value=>{clearTimeout(timer);bridge.removeEventListener("message",receive);resolve(value)};
+      const receive=e=>{
+        if(e.data==="approved:"+id)finish(true);
+        if(e.data==="denied:"+id)finish(false);
+      };
+      const timer=setTimeout(()=>finish(false),90000);
+      bridge.addEventListener("message",receive);
+      bridge.postMessage("approve:"+id);
+    });
+  }else if(/^[a-f0-9]{64}$/.test(id)){
+    ok=prompt("Yönetici terminalinde bu komutu çalıştırıp işlemi onayla. Ardından Tamam’a bas.", "shield667 approve "+id)!==null;
+  }
+  if(!ok)return {ok:false,error:"Yönetici onayı alınamadı."};
+  opts.headers["x-shield-approval"]=id;
+  const response=await api(path,opts);
+  if(response?.error)alert(response.error);
+  return response;
+}
 
 let lastRefresh=0, appliedRefresh=0;
 async function refresh(){

@@ -38,6 +38,10 @@ fn main() {
         "start" => cmd_service(shield667::service::start(&log)),
         "stop" => cmd_service(shield667::service::stop(&log)),
         "install" => cmd_service(shield667::service::install(&log)),
+        #[cfg(windows)]
+        "approve" if rest.len() == 1 => cmd_service(shield667::webui::approve(&rest[0])),
+        #[cfg(windows)]
+        "uninstall" if has_flag(rest, "--task-stopped") => cmd_service(shield667::service::restore_audit(&log)),
         "uninstall" => cmd_service(shield667::service::uninstall(&log)),
         "guard" => cmd_guard(),
         "status" => cmd_status(&db),
