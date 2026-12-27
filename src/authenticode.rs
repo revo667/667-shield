@@ -8,12 +8,20 @@
 //! never from a separate parse of the file. The check shows no UI and fetches
 //! nothing from the network, so it cannot stall the guard; the price is that a
 //! revoked certificate is not noticed.
+//!
+//! What is checked is the file on disk, not the running image: a program could
+//! swap its file for a genuine one after starting.
 
+use crate::browser_shield::Signature;
 use std::path::Path;
+use windows_sys::Win32::Foundation::CRYPT_E_FILE_ERROR;
 use windows_sys::Win32::Security::Cryptography::{
     szOID_ORGANIZATION_NAME, CertFreeCertificateChain, CertGetCertificateChain, CertGetNameStringW, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
     CERT_CHAIN_PARA, CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CERT_TRUST_IS_NOT_SIGNATURE_VALID, CERT_TRUST_IS_PARTIAL_CHAIN,
     CERT_TRUST_IS_UNTRUSTED_ROOT, HCERTCHAINENGINE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW, FILE_SHARE_READ, FILE_VER_GET_NEUTRAL,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
@@ -26,14 +34,40 @@ use windows_sys::Win32::Security::WinTrust::{
 /// only, leaving out the current user's.
 const MACHINE_ENGINE: HCERTCHAINENGINE = 1 as HCERTCHAINENGINE;
 
-/// The organization (`O=`) that signed `exe`, if Windows accepts the signature
-/// embedded in the file. `None` for an unsigned, altered or unreadable file.
+/// The outcome of checking an executable's signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// Windows accepts the signature embedded in the file.
+    Signed(Signature),
+    /// The file was read, and is unsigned, altered or signed by someone the
+    /// machine does not trust.
+    Unsigned,
+    /// The file could not be read just now (missing, locked, no access), which
+    /// says nothing about who signed it.
+    Unchecked,
+}
+
+/// The organization (`O=`) that signed `exe`, if its signature is valid.
 pub fn signer_org(exe: &Path) -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
+    match check(exe) {
+        Check::Signed(signature) => Some(signature.org),
+        _ => None,
+    }
+}
+
+/// Verify the signature embedded in `exe` and read what it vouches for.
+pub fn check(exe: &Path) -> Check {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    // While this handle is open nobody can write to, rename or delete the file,
+    // so the signature and the version resource come from the same content.
+    let Ok(open) = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(exe) else {
+        return Check::Unchecked;
+    };
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: path.as_ptr(),
+        hFile: open.as_raw_handle(),
         ..Default::default()
     };
     let mut data = WINTRUST_DATA {
@@ -47,17 +81,62 @@ pub fn signer_org(exe: &Path) -> Option<String> {
         ..Default::default()
     };
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    // SAFETY: `path`, `file` and `data` outlive both calls. The signer data
-    // belongs to the state handle, so it is read before that is closed, and
-    // the handle is closed whatever the outcome.
-    unsafe {
+    // SAFETY: `open`, `path`, `file` and `data` outlive both calls. The signer
+    // data belongs to the state handle, so it is read before that is closed,
+    // and the handle is closed whatever the outcome.
+    let (status, org) = unsafe {
         let window = std::ptr::null_mut();
-        let accepted = WinVerifyTrust(window, &mut action, (&raw mut data).cast()) == 0;
-        let org = if accepted { verified_org(&data) } else { None };
+        let status = WinVerifyTrust(window, &mut action, (&raw mut data).cast());
+        let org = if status == 0 { verified_org(&data) } else { None };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(window, &mut action, (&raw mut data).cast());
-        org
+        (status, org)
+    };
+    if status == CRYPT_E_FILE_ERROR {
+        return Check::Unchecked;
     }
+    let Some(org) = org else { return Check::Unsigned };
+    let (product, original_name) = version_strings(&path);
+    Check::Signed(Signature { org, product, original_name })
+}
+
+/// `ProductName` and `OriginalFilename` of a file's version resource, empty
+/// where missing. `path` must be NUL-terminated.
+fn version_strings(path: &[u16]) -> (String, String) {
+    // Neutral: read the file itself, never a translated `.mui` file beside it,
+    // which the signature does not cover.
+    const FLAGS: u32 = FILE_VER_GET_NEUTRAL;
+    // SAFETY: `path` is NUL-terminated and `block` has the size asked for.
+    let block = unsafe {
+        let size = GetFileVersionInfoSizeExW(FLAGS, path.as_ptr(), &mut 0);
+        let mut block = vec![0u32; (size as usize).div_ceil(4)]; // DWORD-aligned
+        if size == 0 || GetFileVersionInfoExW(FLAGS, path.as_ptr(), 0, size, block.as_mut_ptr().cast()) == 0 {
+            return Default::default();
+        }
+        block
+    };
+    // A pointer into `block`, with its length.
+    let query = |key: String| {
+        let key: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+        let (mut value, mut len) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: `block` is a version resource and `key` is NUL-terminated.
+        let found = unsafe { VerQueryValueW(block.as_ptr().cast(), key.as_ptr(), &mut value, &mut len) } != 0;
+        (found && !value.is_null()).then_some((value.cast::<u16>().cast_const(), len as usize))
+    };
+    // The first (language, code page) pair. This length is in bytes.
+    let Some((pair, 4..)) = query(r"\VarFileInfo\Translation".into()) else { return Default::default() };
+    // SAFETY: at least four bytes, checked above.
+    let (language, codepage) = unsafe { (*pair, *pair.add(1)) };
+    let text = |name: &str| {
+        let Some((start, len)) = query(format!(r"\StringFileInfo\{language:04x}{codepage:04x}\{name}")) else {
+            return String::new();
+        };
+        // SAFETY: for strings the length is in UTF-16 units, all in `block`.
+        let units = unsafe { std::slice::from_raw_parts(start, len) };
+        let end = units.iter().position(|&u| u == 0).unwrap_or(len);
+        String::from_utf16_lossy(&units[..end])
+    };
+    (text("ProductName"), text("OriginalFilename"))
 }
 
 /// The leaf certificate's organization out of a finished verification.
@@ -142,6 +221,13 @@ mod tests {
             .iter()
             .filter(|base| !base.is_empty())
             .map(|base| Path::new(base).join(sub))
+            // Discord keeps its program in a folder named after the version.
+            .flat_map(|exe| match (exe.exists(), exe.parent().and_then(Path::parent), exe.file_name()) {
+                (false, Some(root), Some(name)) => std::fs::read_dir(root)
+                    .map(|dir| dir.flatten().map(|e| e.path().join(name)).collect())
+                    .unwrap_or_default(),
+                _ => vec![exe],
+            })
             .find(|exe| exe.exists());
         if found.is_none() {
             note(&format!("SKIPPED: {sub} is not installed on this machine"));
@@ -152,12 +238,13 @@ mod tests {
     #[track_caller]
     fn check_browser(sub: &str, org: &str) {
         let Some(exe) = installed(sub) else { return };
-        note(&format!("checking the signature of {}", exe.display()));
+        note(&format!("checking the signature of {}: {:?}", exe.display(), check(&exe)));
         assert_eq!(signer_org(&exe).as_deref(), Some(org), "{}", exe.display());
         // The whole path from a process to a verdict, twice to use the cache.
+        // This also fails if the version resource is not what the table expects.
         let mut trust = Trust::with_peers(&nothing(), &[]);
-        assert!(trust.is_trusted(7, "x", Some(&exe)));
-        assert!(trust.is_trusted(7, "x", Some(&exe)));
+        assert!(trust.is_trusted(std::process::id(), "x", Some(&exe)));
+        assert!(trust.is_trusted(std::process::id(), "x", Some(&exe)));
 
         // The same file with one byte changed is no longer signed by anyone.
         let dir = tempfile::tempdir().unwrap();
@@ -166,7 +253,7 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xff;
         std::fs::write(&altered, bytes).unwrap();
-        assert_eq!(signer_org(&altered), None);
+        assert_eq!(check(&altered), Check::Unsigned);
     }
 
     fn nothing() -> crate::browsers::Installed {
@@ -199,12 +286,22 @@ mod tests {
         check_browser(r"BraveSoftware\Brave-Browser\Application\brave.exe", "Brave Software, Inc.");
         check_browser(r"Vivaldi\Application\vivaldi.exe", "Vivaldi Technologies AS");
         check_browser(r"Programs\Opera\opera.exe", "Opera Norway AS");
-        check_browser(r"Discord\Update.exe", "Discord Inc.");
+        check_browser(r"Programs\Opera GX\opera.exe", "Opera Norway AS");
+        check_browser(r"Discord\app-0\Discord.exe", "Discord Inc.");
     }
 
     #[test]
-    fn unsigned_and_missing_files_have_no_signer() {
-        assert_eq!(signer_org(&std::env::current_exe().unwrap()), None);
-        assert_eq!(signer_org(Path::new(r"C:\no\such\file.exe")), None);
+    fn unsigned_is_told_apart_from_unreadable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(check(&me), Check::Unsigned);
+        assert_eq!(signer_org(&me), None);
+        assert_eq!(check(Path::new(r"C:\no\such\file.exe")), Check::Unchecked);
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("locked.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
+        assert_eq!(check(&exe), Check::Unchecked);
     }
 }
