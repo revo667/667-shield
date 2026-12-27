@@ -227,8 +227,13 @@ impl Trust {
     }
 
     /// Live-event variant: the kernel already reported the signer's Team ID,
-    /// so code from any team outside the trusted set is rejected without
-    /// running `codesign`.
+    /// so trust comes straight from the event — `codesign` is **not** re-run.
+    /// Re-running it raced short-lived helpers (fork/exec, GPU/renderer launch,
+    /// a re-login that cycles profile processes): by the time `codesign`
+    /// executed, the attested pid could already be gone and the browser's own
+    /// process would be mis-classified as a stealer and frozen. The kernel's
+    /// attestation is authoritative — if it says this code is signed by team
+    /// `9V5K9TP787`, it is; nobody without Mozilla/Zen's key can produce that.
     #[cfg(target_os = "macos")]
     pub fn is_trusted_event(&mut self, ev: &crate::eslog::FileEvent) -> bool {
         let exe = ev.exe.as_deref().map(Path::new);
@@ -236,14 +241,16 @@ impl Trust {
             return true;
         }
         let ids = &self.trusted_team_ids;
-        if !ids.is_empty() && !ev.team_id.as_ref().is_some_and(|t| ids.contains(t)) {
-            return false;
+        if ids.is_empty() {
+            // No signing identities known (e.g. only unsigned/ad-hoc browsers):
+            // fall back to the name+install-root check.
+            let name = exe
+                .and_then(|e| e.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return self.is_trusted(ev.pid, &name, exe);
         }
-        let name = exe
-            .and_then(|e| e.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.is_trusted(ev.pid, &name, exe)
+        ev.team_id.as_deref().is_some_and(|t| ids.iter().any(|id| id == t))
     }
 }
 
