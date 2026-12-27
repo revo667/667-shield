@@ -8,6 +8,7 @@
 use crate::log::EventLog;
 use crate::threat_db::ThreatDb;
 use anyhow::{anyhow, Result};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysinfo::{Signal, System};
@@ -270,6 +271,334 @@ pub fn contain_process(pid: u32, exe_path: Option<&str>, log: &EventLog) -> bool
     ok
 }
 
+// -------------------------------------------------------- tree containment
+
+/// What [`contain_tree`] achieved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum Contained {
+    /// These processes are frozen: the reader first, then its descendants.
+    Frozen(Vec<u32>),
+    /// The reader had already exited. What it read may be gone with it.
+    AlreadyGone,
+    /// The reader could not be frozen and may still be running.
+    Failed(String),
+}
+
+/// How often the process list is read again, looking for children that were
+/// started while their siblings were being frozen.
+const TREE_PASSES: usize = 3;
+
+/// Freeze a process caught stealing together with everything it started, and
+/// cut its program's internet access (unless that program is a shared runtime
+/// such as `java`, which other software needs too). Never goes upward, so the
+/// launcher or shell that started it keeps running.
+///
+/// `protected` says which descendants (pid, name, exe) must not be frozen;
+/// such a process is skipped with everything below it. It is not asked about
+/// `pid` itself. If the reader cannot be frozen, its descendants are left alone.
+///
+/// Windows counts suspensions: do not call this again for a process that is
+/// already frozen, or a single resume will no longer wake it.
+pub fn contain_tree(
+    pid: u32,
+    exe: Option<&str>,
+    protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
+    log: &EventLog,
+) -> Contained {
+    if freeze_forbidden(pid) {
+        let why = format!("refusing to freeze pid {pid} (system process or the shield itself)");
+        log.warn("response", format!("could not contain: {why}"));
+        return Contained::Failed(why);
+    }
+    let outcome = match freeze_reader(pid, exe, log) {
+        Contained::Frozen(mut frozen) => {
+            freeze_descendants(pid, &mut frozen, protected, log);
+            Contained::Frozen(frozen)
+        }
+        other => other,
+    };
+    match &outcome {
+        Contained::Frozen(all) => log.action(
+            "response",
+            format!("contained pid {pid} — frozen together with {} process(es) it started", all.len() - 1),
+        ),
+        Contained::AlreadyGone => {
+            log.warn("response", format!("pid {pid} had exited before it could be frozen"))
+        }
+        Contained::Failed(why) => log.warn("response", format!("could not contain pid {pid}: {why}")),
+    }
+    // Last, because netsh is slow. Also useful when the reader is gone: it
+    // stops a second run of the program from going online.
+    if let Some(exe) = exe {
+        if is_shared_runtime(exe) {
+            log.info("response", format!("{exe} is shared by many programs — its network is left alone"));
+        } else if let Err(e) = block_process_network(exe, log) {
+            log.info("response", format!("per-process net block: {e}"));
+        }
+    }
+    outcome
+}
+
+fn freeze_reader(pid: u32, exe: Option<&str>, log: &EventLog) -> Contained {
+    let Some(now) = find_process(pid) else {
+        return Contained::AlreadyGone;
+    };
+    // Windows hands pids out again quickly. (On Unix a process can change its
+    // own exe with exec, so a new name there does not mean a new process.)
+    if cfg!(windows) && !same_file_name(exe, now.exe.as_deref()) {
+        return Contained::AlreadyGone;
+    }
+    match suspend_process(pid, log) {
+        Ok(()) => Contained::Frozen(vec![pid]),
+        Err(_) if find_process(pid).is_none() => Contained::AlreadyGone,
+        Err(e) => Contained::Failed(e.to_string()),
+    }
+}
+
+/// Freeze what the already frozen `root` started, adding each pid to `frozen`.
+fn freeze_descendants(
+    root: u32,
+    frozen: &mut Vec<u32>,
+    protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
+    log: &EventLog,
+) {
+    // Keyed with the start time, so a reused pid is judged again.
+    let mut spared: HashSet<(u32, u64)> = HashSet::new();
+    let mut failed: HashSet<(u32, u64)> = HashSet::new();
+    for _ in 0..TREE_PASSES {
+        let rows = process_rows();
+        let by_pid: HashMap<u32, &Row> = rows.iter().map(|r| (r.pid, r)).collect();
+        let mut stamps: HashMap<u32, ProcessStamp> = HashMap::new();
+        let open = unprotected_descendants(root, parent_links(&rows), &mut |pid| {
+            let row = by_pid[&pid];
+            if frozen.contains(&pid) {
+                return false;
+            }
+            if freeze_forbidden(pid) || spared.contains(&(pid, row.started)) {
+                return true;
+            }
+            // Gone already: nothing to freeze, but its children still count.
+            let Some(stamp) = find_process(pid) else {
+                return false;
+            };
+            if protected(pid, &row.name, stamp.exe.as_deref().map(Path::new)) {
+                spared.insert((pid, row.started));
+                return true;
+            }
+            stamps.insert(pid, stamp);
+            false
+        });
+        let mut found_new = false;
+        for pid in open {
+            let key = (pid, by_pid[&pid].started);
+            let Some(stamp) = stamps.get(&pid).filter(|_| !failed.contains(&key)) else {
+                continue;
+            };
+            found_new = true;
+            // Judging can take a while (signature checks), so make sure the
+            // pid is still the process that was judged. If not, the next pass
+            // looks at it again.
+            if find_process(pid).as_ref() != Some(stamp) {
+                continue;
+            }
+            match suspend_process(pid, log) {
+                Ok(()) => frozen.push(pid),
+                Err(e) => {
+                    failed.insert(key);
+                    log.warn("response", format!("could not freeze child pid {pid}: {e}"));
+                }
+            }
+        }
+        if !found_new {
+            return;
+        }
+    }
+}
+
+/// One process in a snapshot of the process list.
+struct Row {
+    pid: u32,
+    parent: u32,
+    /// Seconds since the epoch; 0 when it could not be read.
+    started: u64,
+    name: String,
+}
+
+fn process_rows() -> Vec<Row> {
+    let mut sys = System::new();
+    crate::refresh_process_table(&mut sys);
+    sys.processes()
+        .values()
+        // Linux lists threads as well; they are frozen with their process.
+        .filter(|p| p.thread_kind().is_none())
+        .map(|p| Row {
+            pid: p.pid().as_u32(),
+            parent: p.parent().map_or(0, |pp| pp.as_u32()),
+            started: p.start_time(),
+            name: p.name().to_string_lossy().into_owned(),
+        })
+        .collect()
+}
+
+/// The (pid, parent) links that can be true. Windows keeps a dead parent's pid
+/// in the child, and that pid may belong to a newer, unrelated process by now:
+/// a real parent started no later than its child. Unknown times prove nothing,
+/// so those links are dropped too.
+fn parent_links(rows: &[Row]) -> Vec<(u32, u32)> {
+    let started: HashMap<u32, u64> = rows.iter().map(|r| (r.pid, r.started)).collect();
+    rows.iter()
+        .filter(|r| started.get(&r.parent).is_some_and(|&p| p != 0 && p <= r.started))
+        .map(|r| (r.pid, r.parent))
+        .collect()
+}
+
+/// Every process below `pid`, nearest first, from (pid, parent) pairs. `pid`
+/// itself is never included, not even when the pairs form a cycle.
+pub fn descendants(pid: u32, table: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::from([pid]);
+    let mut queue = VecDeque::from([pid]);
+    while let Some(parent) = queue.pop_front() {
+        for &(child, _) in table.iter().filter(|(_, p)| *p == parent) {
+            if seen.insert(child) {
+                found.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    found
+}
+
+/// [`descendants`] without the protected ones and everything below them.
+/// `protected` is asked once per process, and never about one that is only
+/// reachable through a protected process.
+fn unprotected_descendants(
+    pid: u32,
+    mut links: Vec<(u32, u32)>,
+    protected: &mut dyn FnMut(u32) -> bool,
+) -> Vec<u32> {
+    let mut allowed = HashSet::new();
+    loop {
+        let found = descendants(pid, &links);
+        // `insert` is false for a process that was already asked about.
+        match found.iter().copied().find(|&p| allowed.insert(p) && protected(p)) {
+            Some(p) => links.retain(|&(child, _)| child != p),
+            None => return found,
+        }
+    }
+}
+
+/// Is this program a runtime or system tool that runs other people's code?
+/// Blocking its network would break unrelated software, and trusting it would
+/// trust every script.
+pub fn is_shared_runtime(exe: &str) -> bool {
+    const RUNTIMES: &[&str] = &[
+        "java", "javaw", "python", "pythonw", "node", "powershell", "pwsh", "cmd", "wscript",
+        "cscript", "mshta", "rundll32", "regsvr32",
+    ];
+    let name = file_name(exe).to_ascii_lowercase();
+    RUNTIMES.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+}
+
+/// Last part of a path in either notation, whatever platform this runs on.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Can both paths name the same program? Only the file name is compared, since
+/// one folder can be written in several ways. An unknown path rules nothing out.
+pub(crate) fn same_file_name(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a.filter(|s| !s.is_empty()), b) {
+        (Some(a), Some(b)) => file_name(a).to_lowercase() == file_name(b).to_lowercase(),
+        _ => true,
+    }
+}
+
+// -------------------------------------------------------- process identity
+
+/// Which process a pid stood for at one moment. A pid alone is not enough: the
+/// OS gives it to a new process once the old one has exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStamp {
+    pub exe: Option<String>,
+    /// Start time in the OS's own unit, only good for comparing; 0 if unknown.
+    pub started: u64,
+}
+
+impl ProcessStamp {
+    /// Certainly the same process? Unknown details count as "no".
+    pub fn same_as(&self, other: &ProcessStamp) -> bool {
+        // Linux start times are derived from the boot time, which can shift by
+        // a second when the clock is corrected.
+        let slack = if cfg!(target_os = "linux") { 1 } else { 0 };
+        self.exe.is_some()
+            && self.exe == other.exe
+            && self.started != 0
+            && other.started != 0
+            && self.started.abs_diff(other.started) <= slack
+    }
+}
+
+/// The process that has this pid now, or `None` if there is none (an exited
+/// process that is only waiting to be cleaned up counts as none).
+pub fn find_process(pid: u32) -> Option<ProcessStamp> {
+    #[cfg(windows)]
+    {
+        win::find_process(pid)
+    }
+    #[cfg(unix)]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, UpdateKind};
+        let pid = Pid::from_u32(pid);
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        let p = sys.process(pid)?;
+        if matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+            return None;
+        }
+        let exe = p.exe().map(|e| e.to_string_lossy().into_owned()).filter(|e| !e.is_empty());
+        Some(ProcessStamp { exe, started: p.start_time() })
+    }
+}
+
+/// What [`kill_if_same`] found at the pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Killed,
+    /// Nothing has this pid any more.
+    Gone,
+    /// The pid belongs to another process now, which was left alone.
+    Different,
+}
+
+/// Kill a process, but only if the pid still means the process in `stamp`.
+pub fn kill_if_same(pid: u32, stamp: &ProcessStamp, log: &EventLog) -> Result<Ended> {
+    if freeze_forbidden(pid) {
+        return Err(anyhow!("refusing to kill pid {pid} (system process or the shield itself)"));
+    }
+    #[cfg(windows)]
+    let ended = win::kill_if_same(pid, stamp)?;
+    #[cfg(unix)]
+    let ended = match find_process(pid) {
+        None => Ended::Gone,
+        Some(now) if !stamp.same_as(&now) => Ended::Different,
+        Some(_) => {
+            run("kill", &["-KILL", &pid.to_string()], log)?;
+            Ended::Killed
+        }
+    };
+    if ended == Ended::Killed {
+        log.action("response", format!("terminated pid {pid}"));
+    }
+    Ok(ended)
+}
+
+// -------------------------------------------------- per-program network
+
 /// Build a deterministic, filesystem-safe firewall rule name for an exe path.
 /// (Used by the Windows firewall path and by tests.)
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -419,9 +748,16 @@ pub fn resume_process(pid: u32, log: &EventLog) -> Result<()> {
 
 #[cfg(windows)]
 mod win {
+    use super::{Ended, ProcessStamp};
     use anyhow::{anyhow, Result};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+        PROCESS_TERMINATE,
+    };
 
     // Not in the public SDK headers but stable since NT 5; it suspends every
     // thread of a process in one call, as Process Explorer and Resource
@@ -450,6 +786,70 @@ mod win {
                 Ok(())
             }
         }
+    }
+
+    pub fn find_process(pid: u32) -> Option<ProcessStamp> {
+        // SAFETY: the handle is ours, checked for null and closed below.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                // Only this error means "no such pid"; any other one means the
+                // process exists but may not be looked at.
+                return (GetLastError() != ERROR_INVALID_PARAMETER)
+                    .then_some(ProcessStamp { exe: None, started: 0 });
+            }
+            let found = stamp(h);
+            CloseHandle(h);
+            found
+        }
+    }
+
+    pub fn kill_if_same(pid: u32, expected: &ProcessStamp) -> Result<Ended> {
+        // SAFETY: as above. The pid cannot be reused while the handle is open,
+        // so the process that is checked is the one that is killed.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                let err = std::io::Error::last_os_error();
+                return match find_process(pid) {
+                    None => Ok(Ended::Gone),
+                    Some(now) if !expected.same_as(&now) => Ok(Ended::Different),
+                    Some(_) => Err(anyhow!("cannot open pid {pid}: {err}")),
+                };
+            }
+            let result = match stamp(h) {
+                None => Ok(Ended::Gone),
+                Some(now) if !expected.same_as(&now) => Ok(Ended::Different),
+                Some(_) if TerminateProcess(h, 1) != 0 => Ok(Ended::Killed),
+                Some(_) => Err(anyhow!("cannot terminate pid {pid}: {}", std::io::Error::last_os_error())),
+            };
+            CloseHandle(h);
+            result
+        }
+    }
+
+    /// Identity of an open process, or `None` once it has exited (its pid
+    /// lives on while someone holds a handle).
+    ///
+    /// # Safety
+    /// `h` must be a valid process handle with query access.
+    unsafe fn stamp(h: HANDLE) -> Option<ProcessStamp> {
+        let mut code = 0u32;
+        if GetExitCodeProcess(h, &mut code) != 0 && code != STILL_ACTIVE as u32 {
+            return None;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let started = if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0 {
+            (created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64
+        } else {
+            0
+        };
+        let mut buf = vec![0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        let exe = (QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0)
+            .then(|| String::from_utf16_lossy(&buf[..len as usize]));
+        Some(ProcessStamp { exe, started })
     }
 }
 
@@ -489,6 +889,160 @@ mod tests {
         for pid in [0, 1, 4, std::process::id()] {
             assert!(suspend_process(pid, &log).is_err(), "pid {pid} must be refused");
         }
+    }
+
+    #[test]
+    fn descendants_follow_the_tree_down_and_survive_cycles() {
+        assert_eq!(descendants(1, &[(2, 1), (3, 2), (4, 9), (1, 3)]), [2, 3]);
+        assert!(descendants(7, &[(7, 7), (2, 1)]).is_empty());
+    }
+
+    #[test]
+    fn shared_runtimes_are_recognised_by_file_name() {
+        for exe in [r"C:\x\JAVAW.EXE", "C:/x/python.exe", "/usr/bin/node", "powershell.exe", "rundll32"] {
+            assert!(is_shared_runtime(exe), "{exe}");
+        }
+        for exe in ["CoolGame.exe", r"C:\java\CoolGame.exe", "java.exe.exe", ""] {
+            assert!(!is_shared_runtime(exe), "{exe}");
+        }
+    }
+
+    fn row(pid: u32, parent: u32, started: u64) -> Row {
+        Row { pid, parent, started, name: format!("p{pid}") }
+    }
+
+    #[test]
+    fn a_reused_parent_pid_is_not_a_parent() {
+        // 20 started before "its parent" 10 did, so 10 is a newer process that
+        // got the real parent's old pid. 40's start time is unknown.
+        let rows = [row(10, 1, 500), row(20, 10, 400), row(30, 10, 500), row(40, 10, 0), row(50, 99, 600)];
+        assert_eq!(parent_links(&rows), [(30, 10)]);
+    }
+
+    #[test]
+    fn a_protected_process_shields_everything_below_it() {
+        let links = [(2, 1), (3, 2), (4, 3), (5, 1)];
+        let mut asked = Vec::new();
+        let open = unprotected_descendants(1, links.to_vec(), &mut |pid| {
+            asked.push(pid);
+            pid == 2
+        });
+        assert_eq!(open, [5]);
+        assert!(!asked.contains(&3) && !asked.contains(&4), "asked about {asked:?}");
+    }
+
+    #[test]
+    fn the_shield_is_never_contained() {
+        let log = EventLog::new(false);
+        let out = contain_tree(std::process::id(), None, &mut |_, _, _| false, &log);
+        assert!(matches!(out, Contained::Failed(_)), "{out:?}");
+    }
+
+    /// A process this test started, with one child of its own. Always resumed
+    /// and killed at the end, also when an assertion fails.
+    struct Tree {
+        root: std::process::Child,
+        frozen: Vec<u32>,
+        below: Vec<u32>,
+    }
+
+    impl Tree {
+        fn start() -> Self {
+            #[cfg(unix)]
+            let mut cmd = Command::new("/bin/sh");
+            #[cfg(unix)]
+            cmd.args(["-c", "sleep 60 & wait"]);
+            #[cfg(windows)]
+            let mut cmd = Command::new("cmd.exe");
+            #[cfg(windows)]
+            cmd.args(["/c", "ping -n 60 127.0.0.1"]);
+            let root = cmd.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let mut tree = Tree { root, frozen: Vec::new(), below: Vec::new() };
+            for _ in 0..100 {
+                tree.below = descendants(tree.root.id(), &parent_links(&process_rows()));
+                if !tree.below.is_empty() {
+                    return tree;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("the child process never appeared");
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let log = EventLog::new(false);
+            for pid in &self.frozen {
+                let _ = resume_process(*pid, &log);
+            }
+            for pid in &self.below {
+                if let Some(stamp) = find_process(*pid) {
+                    let _ = kill_if_same(*pid, &stamp, &log);
+                }
+            }
+            let _ = self.root.kill();
+            let _ = self.root.wait();
+        }
+    }
+
+    #[test]
+    fn contains_the_reader_and_its_child() {
+        let log = EventLog::new(false);
+        let mut tree = Tree::start();
+        let pid = tree.root.id();
+        let out = contain_tree(pid, None, &mut |_, _, _| false, &log);
+        let Contained::Frozen(frozen) = out else { panic!("{out:?}") };
+        tree.frozen = frozen.clone();
+        assert_eq!(frozen[0], pid, "the reader is frozen first");
+        assert!(tree.below.iter().all(|p| frozen.contains(p)), "{frozen:?} lacks {:?}", tree.below);
+        assert!(log.snapshot().iter().any(|e| e.message.contains(&format!("contained pid {pid}"))));
+        #[cfg(unix)]
+        for p in &frozen {
+            let ps = Command::new("ps").args(["-o", "state=", "-p", &p.to_string()]).output().unwrap();
+            assert!(String::from_utf8_lossy(&ps.stdout).trim().starts_with('T'), "pid {p} still runs");
+        }
+    }
+
+    #[test]
+    fn a_protected_child_keeps_running() {
+        let log = EventLog::new(false);
+        let mut tree = Tree::start();
+        let pid = tree.root.id();
+        let out = contain_tree(pid, None, &mut |_, _, _| true, &log);
+        if let Contained::Frozen(f) = &out {
+            tree.frozen = f.clone();
+        }
+        assert_eq!(out, Contained::Frozen(vec![pid]));
+    }
+
+    #[test]
+    fn a_reader_that_exited_is_reported_as_gone() {
+        let log = EventLog::new(false);
+        let mut tree = Tree::start();
+        let pid = tree.root.id();
+        // Killed but not waited for: a zombie on Unix, an exited process with
+        // an open handle on Windows. Neither may count as frozen.
+        tree.root.kill().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(contain_tree(pid, None, &mut |_, _, _| false, &log), Contained::AlreadyGone);
+        assert!(!log.snapshot().iter().any(|e| e.message.contains("contained pid")));
+    }
+
+    #[test]
+    fn kill_refuses_a_different_process() {
+        let log = EventLog::new(false);
+        let mut tree = Tree::start();
+        let pid = tree.root.id();
+        let real = find_process(pid).unwrap();
+        let other_exe = ProcessStamp { exe: Some("/other/program".into()), ..real.clone() };
+        let other_start = ProcessStamp { started: real.started + 100_000_000, ..real.clone() };
+        for stamp in [other_exe, other_start] {
+            assert_eq!(kill_if_same(pid, &stamp, &log).unwrap(), Ended::Different);
+        }
+        assert!(tree.root.try_wait().unwrap().is_none(), "must still be running");
+        assert_eq!(kill_if_same(pid, &real, &log).unwrap(), Ended::Killed);
+        tree.root.wait().unwrap();
+        assert_eq!(kill_if_same(pid, &real, &log).unwrap(), Ended::Gone);
     }
 
     #[test]
