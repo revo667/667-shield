@@ -66,26 +66,22 @@ pub fn terminate(pid: u32, confirm: bool, log: &EventLog) -> bool {
 
 /// True if the command line `args` (`args[0]` is the program) opens a remote
 /// debugging channel onto one of the `real_user_data` folders. Without
-/// `--user-data-dir` the browser uses its real folder.
+/// `--user-data-dir` the browser uses its real folder. As in Chromium, a flag
+/// takes a value only after `=`.
+///
+/// Paths are compared as text, so a junction or symlink that leads to a real
+/// folder is not recognised.
 pub fn is_hijack_launch(args: &[String], real_user_data: &[PathBuf]) -> bool {
     let mut debugging = false;
     let mut user_data_dir = None;
-    let mut rest = args.iter().skip(1).take_while(|a| *a != "--").peekable();
-    while let Some(arg) = rest.next() {
+    for arg in args.iter().skip(1).take_while(|a| *a != "--") {
         let Some((name, value)) = split_flag(arg) else {
             continue;
         };
         match name.as_str() {
             "remote-debugging-port" | "remote-debugging-pipe" => debugging = true,
             // The last one wins, as in Chromium.
-            "user-data-dir" => {
-                let value = value.or_else(|| {
-                    rest.peek()
-                        .map(|next| next.as_str())
-                        .filter(|next| !is_known_flag(next))
-                });
-                user_data_dir = Some(value.unwrap_or(""));
-            }
+            "user-data-dir" => user_data_dir = Some(value.unwrap_or("")),
             _ => {}
         }
     }
@@ -95,6 +91,11 @@ pub fn is_hijack_launch(args: &[String], real_user_data: &[PathBuf]) -> bool {
     let Some(dir) = user_data_dir.and_then(path_parts) else {
         return true;
     };
+    // A share or an 8.3 short name may lead to a real folder, and only the disk
+    // could tell.
+    if dir[0] == "//" || dir.iter().any(|part| has_short_name_mark(part)) {
+        return true;
+    }
     let real: Vec<_> = real_user_data
         .iter()
         .filter_map(|p| path_parts(&p.to_string_lossy()))
@@ -121,20 +122,16 @@ fn split_flag(arg: &str) -> Option<(String, Option<&str>)> {
     Some((name.to_ascii_lowercase(), value))
 }
 
-/// Whether `arg` is a flag rather than the value of the one before it. A leading
-/// `/` also starts a Unix path, so there only the flags read here count.
-fn is_known_flag(arg: &str) -> bool {
-    arg.starts_with('-')
-        || split_flag(arg).is_some_and(|(name, _)| {
-            matches!(
-                name.as_str(),
-                "remote-debugging-port" | "remote-debugging-pipe" | "user-data-dir"
-            )
-        })
+/// Whether `part` holds `~` and a digit, as 8.3 short names do.
+fn has_short_name_mark(part: &str) -> bool {
+    part.as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
 }
 
 /// Lowercased components of an absolute path, the root first, resolved without
-/// touching the disk. None if the path is relative or empty.
+/// touching the disk. Trailing dots and spaces are dropped from each component,
+/// as Windows does. None if the path is relative or empty.
 fn path_parts(path: &str) -> Option<Vec<String>> {
     let path = path.trim_matches('"').replace('\\', "/").to_lowercase();
     let path = path.strip_prefix("//?/").unwrap_or(&path);
@@ -152,9 +149,14 @@ fn path_parts(path: &str) -> Option<Vec<String>> {
     let mut parts = vec![root.to_string()];
     for part in tail.split('/') {
         match part {
-            "" | "." => {}
+            "." => {}
             ".." => parts.truncate((parts.len() - 1).max(1)),
-            _ => parts.push(part.to_string()),
+            _ => {
+                let part = part.trim_end_matches(['.', ' ']);
+                if !part.is_empty() {
+                    parts.push(part.to_string());
+                }
+            }
         }
     }
     Some(parts)
@@ -284,8 +286,8 @@ mod tests {
         for dir_flag in ["--user-data-dir", "-user-data-dir", "/User-Data-Dir"] {
             let pipe = "--remote-debugging-pipe";
             assert!(!hijack(&[pipe, &format!(r"{dir_flag}=C:\Temp\p")]), "{dir_flag}=");
-            assert!(!hijack(&[pipe, dir_flag, r"C:\Temp\p"]), "{dir_flag} value");
-            assert!(hijack(&[pipe, dir_flag, REAL]), "{dir_flag} real");
+            // Chromium takes a value only after `=`; what follows is a URL.
+            assert!(hijack(&[pipe, dir_flag, r"C:\Temp\p"]), "{dir_flag} value");
         }
     }
 
@@ -295,6 +297,7 @@ mod tests {
         let other = r"--user-data-dir=C:\Temp\p";
         assert!(hijack(&["--remote-debugging-pipe", other, &real]));
         assert!(!hijack(&["--remote-debugging-pipe", &real, other]));
+        assert!(hijack(&["--remote-debugging-pipe", other, "--user-data-dir", r"C:\x"]));
     }
 
     #[test]
@@ -314,7 +317,8 @@ mod tests {
     #[test]
     fn unix_style_paths_work_too() {
         let args = |dir: &str| {
-            ["chrome", "--remote-debugging-pipe", "--user-data-dir", dir].map(String::from)
+            let dir = format!("--user-data-dir={dir}");
+            ["chrome", "--remote-debugging-pipe", &dir].map(String::from)
         };
         let real = [PathBuf::from("/home/me/.config/google-chrome")];
         assert!(is_hijack_launch(&args("/home/me/.config/google-chrome/"), &real));
@@ -333,6 +337,25 @@ mod tests {
         assert!(hijack(&["--remote-debugging-pipe", "--user-data-dir"]));
         assert!(hijack(&["--user-data-dir", "--remote-debugging-pipe"]));
         assert!(hijack(&["--user-data-dir", "/remote-debugging-pipe"]));
+    }
+
+    #[test]
+    fn trailing_dots_and_spaces_are_ignored_as_windows_does() {
+        assert!(debugging(&format!("{REAL}.")));
+        assert!(debugging(&format!("{REAL} . ")));
+        assert!(debugging(&REAL.replace(r"\Google", r".\Google. ")));
+        assert!(!debugging(&format!("{REAL}.old")));
+    }
+
+    #[test]
+    fn short_names_and_unc_paths_are_unprovable() {
+        assert!(debugging(r"C:\Users\me\AppData\Local\Google\Chrome\USERDA~1"));
+        assert!(debugging(r"C:\PROGRA~2\profile"));
+        assert!(debugging(r"\\localhost\C$\Temp\p"));
+        assert!(debugging("//server/share/p"));
+        assert!(debugging(r"\\?\UNC\server\share\p"));
+        // A tilde without a digit is an ordinary name.
+        assert!(!debugging(r"C:\Temp\~profile"));
     }
 
     #[test]
