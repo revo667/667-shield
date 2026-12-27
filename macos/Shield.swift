@@ -65,7 +65,23 @@ final class Shield: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationD
                 try? await Task.sleep(nanoseconds:2_000_000_000)
                 let state = try? await view.evaluateJavaScript("document.querySelector('#heroState').textContent")
                 print(state ?? "Missing dashboard")
-                let ok = try? await view.evaluateJavaScript("!!STATE && document.querySelectorAll('.module').length===3 && document.body.scrollWidth <= innerWidth")
+                let ok = try? await view.evaluateJavaScript("""
+                  !!STATE && document.querySelectorAll('.module').length===3 &&
+                  document.body.scrollWidth <= innerWidth &&
+                  !document.querySelector('#crest,#waves,#ramFoot,#platFoot') &&
+                  document.querySelectorAll('#inventory button span').length === Math.min(3, STATE.browsers.length) &&
+                  [...document.querySelectorAll('body *')].every(node => {
+                    const css = getComputedStyle(node);
+                    return [css.color,css.backgroundColor,css.borderTopColor].every(value => {
+                      if (value.startsWith('oklab(')) {
+                        const [l,a,b] = value.slice(6,-1).split(' ').map(Number);
+                        return a===0 && b===0;
+                      }
+                      const channels = value.match(/[0-9]+/g);
+                      return !channels || (channels[0]===channels[1] && channels[1]===channels[2]);
+                    });
+                  })
+                """)
                 exit(ok as? Bool == true ? 0 : 1)
                 #else
                 return
