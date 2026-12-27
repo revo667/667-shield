@@ -201,10 +201,24 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _ = platform::resume_process(self.pid(), &EventLog::new(false));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_tree(&mut self.child);
     }
+}
+
+/// End a child and everything it started, frozen or not.
+fn kill_tree(child: &mut Child) {
+    let log = EventLog::new(false);
+    let mut sys = sysinfo::System::new();
+    shield667::refresh_process_table(&mut sys);
+    let links = sys.processes().values().filter_map(|p| Some((p.pid().as_u32(), p.parent()?.as_u32())));
+    for pid in platform::descendants(child.id(), &links.collect::<Vec<_>>()) {
+        if let Some(stamp) = platform::find_process(pid) {
+            let _ = platform::kill_if_same(pid, &stamp, &log);
+        }
+    }
+    let _ = platform::resume_process(child.id(), &log);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 const READ: &str = "say ready; $null = [IO.File]::ReadAllBytes($env:P); [Threading.Thread]::Sleep(60000)";
@@ -241,14 +255,13 @@ fn parent_and_child_are_both_frozen() {
     );
     let parent = Reader::start(&script, &f.file("Default/Network/Cookies"));
     let child: u32 = parent.line().parse().unwrap();
-    let stamp = platform::find_process(child).unwrap();
+    assert!(platform::find_process(child).is_some());
     assert_eq!(parent.line(), "ready");
     f.assert_caught(parent.pid(), "Cookies");
     let incident = incident::shared().list().into_iter().find(|i| i.pid == parent.pid()).unwrap();
     let both = matches!(&incident.outcome, Contained::Frozen(p) if p.first() == Some(&parent.pid()) && p.contains(&child));
     // Ends the parent as well as the child.
     let ended = incident::shared().terminate(incident.id, &f.log);
-    let _ = platform::kill_if_same(child, &stamp, &f.log);
     assert!(both, "{incident:?}{}", f.story());
     let ended = ended.unwrap();
     assert!(ended.contains(&parent.pid()) && ended.contains(&child), "{ended:?}");
@@ -291,8 +304,13 @@ fn a_trusted_process_goes_on() {
 
 #[test]
 fn a_browser_opened_for_remote_control_freezes_its_launcher() {
+    use std::os::windows::process::CommandExt;
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    // `cmd` posing as Chrome, started by PowerShell. The flag is only a remark.
+    if !command_lines_are_readable() {
+        return skip("işlemlerin komut satırı okunamıyor");
+    }
+    // `cmd` posing as Chrome, started by another `cmd`. The flag is only a
+    // remark to it.
     let dir = tempfile::tempdir().unwrap();
     let chrome = dir.path().join("chrome.exe");
     fs::copy(Path::new(&std::env::var_os("ComSpec").unwrap()), &chrome).unwrap();
@@ -301,25 +319,53 @@ fn a_browser_opened_for_remote_control_freezes_its_launcher() {
         let (log, stop, db) = (log.clone(), stop.clone(), ThreatDb::embedded().unwrap());
         std::thread::spawn(move || watchdog::run(&db, &log, Duration::from_millis(500), false, stop))
     };
-    let script = "$i = [Diagnostics.ProcessStartInfo]::new($env:P,
-                    '/d /c ping -n 120 127.0.0.1 & rem --remote-debugging-port=9222');
-                  $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true;
-                  say ([Diagnostics.Process]::Start($i).Id); [Threading.Thread]::Sleep(60000)";
-    let launcher = Reader::start(script, &chrome);
-    let browser: u32 = launcher.line().parse().unwrap();
-    let alerts = || log.snapshot().iter().filter(|e| e.message.contains("uzaktan denetime açık")).count();
+    let line = format!(
+        r#"/d /s /c ""{}" /d /c ping -n 60 127.0.0.1 ^& rem --remote-debugging-port=9222""#,
+        chrome.display()
+    );
+    let child = Command::new("cmd").raw_arg(line).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+    let launcher = Launched(child);
+    let alerts = || -> Vec<String> {
+        let events = log.snapshot();
+        let ours = events.into_iter().map(|e| e.message).filter(|m| m.contains("(pid ") && m.contains("uzaktan denetime açık"));
+        ours.collect()
+    };
     let start = Instant::now();
-    while alerts() == 0 && start.elapsed() < Duration::from_secs(15) {
+    while alerts().is_empty() && start.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(100));
     }
     // More rounds must not repeat it.
     std::thread::sleep(Duration::from_secs(2));
     stop.store(true, Ordering::Relaxed);
     let _ = watchdog.join();
-    let frozen = [launcher.pid(), browser].map(|pid| incident::shared().is_frozen(pid));
-    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &browser.to_string()]).output();
     let story: String = log.snapshot().iter().map(|e| format!("\n  {e}")).collect();
-    assert_eq!((alerts(), frozen), (1, [true, false]), "{story}");
+    let alerts = alerts();
+    assert_eq!(alerts.len(), 1, "{story}");
+    let pid = alerts[0].split_once("(pid ").and_then(|(_, rest)| rest.split_once(')')).unwrap().0;
+    let browser: u32 = pid.parse().unwrap();
+    assert!(platform::find_process(browser).is_some(), "the browser is still open");
+    assert!(alerts[0].contains("Tarayıcıyı hemen kapat"), "{story}");
+    let frozen = [launcher.0.id(), browser].map(|pid| incident::shared().is_frozen(pid));
+    assert_eq!(frozen, [true, false], "{story}");
+}
+
+/// Wine does not tell them.
+fn command_lines_are_readable() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let me = sysinfo::get_current_pid().unwrap();
+    let mut sys = System::new();
+    let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[me]), true, kind);
+    sys.process(me).is_some_and(|p| !p.cmd().is_empty())
+}
+
+/// A child that is killed when dropped, with everything it started.
+struct Launched(Child);
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        kill_tree(&mut self.0);
+    }
 }
 
 #[test]
