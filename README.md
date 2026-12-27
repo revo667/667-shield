@@ -5,8 +5,7 @@ browser secrets — Chrome/Chromium & Firefox cookies, saved passwords and
 encryption keys — plus crypto clipboard and Discord exfiltration channels,
 against infostealers and RATs. It also includes a **DPI-bypass** feature so
 users (in Turkey and elsewhere) can reach ISP-blocked sites like Discord,
-Roblox and Wattpad. Written in Rust; the modern UI runs in your own browser, so
-the shield process itself idles around ~15 MB — a fraction of a commercial AV.
+Roblox and Wattpad. The Rust guard runs independently of the Windows desktop window or browser dashboard.
 
 > Defensive only. It detects and contains threats to **your own** machine. It
 > deliberately does **not** attack anyone's infrastructure (no webhook
@@ -29,6 +28,30 @@ the shield process itself idles around ~15 MB — a fraction of a commercial AV.
 | **DPI Bypass** | Runs the vendored GoodbyeDPI engine so ISP deep-packet-inspection can't keep you off Discord / Roblox / Wattpad. No single method works on every Turkish ISP, so it **auto-tries the 7 known methods, probes which actually unblocks the sites, keeps the first that works and remembers it** for next time. Windows only. See [Credits](#credits--thanks). |
 | **Desktop Alerts** | When running in the background, raises a native pop-up on every catch/contain/neutralize event (Windows toast, macOS/Linux native notification) so you notice threats with the dashboard closed. |
 | **Background Service** | `start`/`stop` run the shield detached so it keeps protecting after the window closes; `install` registers a per-user login auto-start (Windows Task Scheduler, no admin) plus the right-click "667 Shield ile Tara" scan menu. |
+
+## Windows masaüstü uygulaması (önizleme)
+
+1. GitHub Actions içindeki başarılı **Windows build** çalışmasından
+   **shield667-installer** arşivini indirip çıkar. Daha önce elle açtığın
+   bekçiyi kapat. Kurucu aynı adlı başlangıç görevini değiştirir.
+2. **667-Shield-Setup.exe** dosyasını normal şekilde aç. Kendi Windows
+   hesabında yönetici onayı ver. Farklı bir yönetici hesabının bilgilerini
+   girersen görev o hesaba kurulabilir. Panel için WebView2 Runtime gerekir.
+3. Başlat menüsünden **667 Shield** aç. Pencereyi kapatınca simge sistem
+   tepsisinde kalır. Çift tıklayarak geri açabilirsin. Panelden çıkmak
+   arka plan görevini durdurmaz. Durumu panelden kontrol et.
+4. Yetkili bekçi ayar değişikliği için masaüstü uygulamasından yönetici onayı
+   ister. İşlemi kontrol et ve yalnızca kendi başlattığın isteği onayla.
+   Onay tek kullanımlıktır ve 90 saniye geçerlidir. Bekçi düşük yetkiyle
+   çalışıyorsa bu ek kontrol yoktur.
+5. Kaldırmak için tepsi menüsünden panelden çık ve Windows **Yüklü uygulamalar**
+   ekranından 667 Shield'ı kaldır. Kurucu görevini siler ve kayıtlı denetim
+   ayarlarını geri yüklemeyi dener.
+
+Bu önizleme kod imzalı değildir. Gerçek bilgisayarda kurulum, yeniden başlatma,
+yönetici onayı, günlük kullanım ve kaldırma testleri gereklidir. Dosya okuma
+olayları erişimden sonra gelir. Tarayıcı içine yerleşen veya yönetici yetkisi
+alan zararlılar fark edilmeyebilir.
 
 ## Build & run
 
@@ -95,10 +118,10 @@ Windows firewall rules require admin/root.
 
 ### Browser Shield on Windows
 
-For live monitoring, close the foreground shield or run `shield667 stop` for a
+For a manual CLI installation without the desktop installer, close the foreground shield or run `shield667 stop` for a
 background instance. Start `shield667.exe run` **as administrator** under your
 usual account. Opening the executable again only reconnects to an existing
-dashboard. Normal login auto-start runs without elevation.
+dashboard. The CLI login task runs without elevation. The desktop installer creates a highest-privilege task instead. Do not mix the two installation methods.
 
 Check the dashboard or run `shield667 status` in another terminal. The command
 reports the dashboard's monitoring mode. It cannot see a standalone

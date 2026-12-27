@@ -88,6 +88,13 @@ jobs:
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc windows/setup.iss
 
+      - name: Verify setup, task registration and uninstall
+        shell: pwsh
+        timeout-minutes: 4
+        env:
+          SHIELD_RUNNER: ${{ runner.environment }}
+        run: ./windows/test-setup.ps1
+
       - uses: actions/upload-artifact@v7
         with:
           name: shield667-installer
