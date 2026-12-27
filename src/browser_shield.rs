@@ -369,7 +369,7 @@ pub fn windows_verdict(exe: &str, signature: Option<&Signature>, env: &WinDirs) 
 
 /// Make text from an untrusted file safe to log: no control characters or
 /// invisible formatting (which could forge or disguise a line), and not long.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     const MAX: usize = 64;
     let hidden = |c: char| {
         c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')

@@ -1,7 +1,10 @@
 //! Live process watchdog — scan running processes for known stealer/dropper
-//! indicators and (on confirmation) terminate them.
+//! indicators and (on confirmation) terminate them. On Windows it also notices
+//! browsers that were started for remote control ([`is_hijack_launch`]).
 
+use crate::browser_shield::printable;
 use crate::log::EventLog;
+use crate::platform::ProcessStamp;
 use crate::{incident, platform};
 use crate::threat_db::ThreatDb;
 use std::path::PathBuf;
@@ -168,6 +171,142 @@ fn path_parts(path: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// Programs that open a remote debugging port onto the user's own logins when
+/// told to: the Chromium browsers, and Discord, which is built on Chromium.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn can_be_remote_controlled(name: &str) -> bool {
+    const NAMES: [&str; 8] = [
+        "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "discord.exe", "discordptb.exe",
+        "discordcanary.exe",
+    ];
+    NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// `parent` is what has the pid of a process' parent now. It can only be the
+/// real one if it started first.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn real_parent(parent: Option<ProcessStamp>, child_started: u64) -> Option<ProcessStamp> {
+    parent.filter(|p| p.started != 0 && p.started <= child_started)
+}
+
+/// Who started a browser for remote control.
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Launcher {
+    /// It has exited.
+    Gone,
+    /// Still running: not one to freeze, or it could not be frozen.
+    Known(String),
+    /// Frozen, with the number of the incident.
+    Contained(String, u64),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hijack_text(name: &str, pid: u32, launcher: &Launcher) -> String {
+    let launcher = match launcher {
+        Launcher::Gone => "Başlatan program kapanmış.".to_string(),
+        Launcher::Known(who) => format!("Başlatan program: {}.", printable(who)),
+        Launcher::Contained(who, id) => format!("Başlatan program {} donduruldu (olay {id}).", printable(who)),
+    };
+    format!(
+        "{} (pid {pid}) uzaktan denetime açık başlatıldı; çerezlerin bu yolla okunabilir. \
+         Tarayıcıyı hemen kapat. {launcher}",
+        printable(name)
+    )
+}
+
+/// Looks for browsers started for remote control. Command lines are read for
+/// those programs only, and once per process.
+#[cfg(windows)]
+struct HijackWatch {
+    trust: crate::browser_shield::Trust,
+    /// Processes looked at, by pid and start time, with the tries so far.
+    seen: std::collections::HashMap<(Pid, u64), u32>,
+    /// Those that were reported.
+    reported: std::collections::HashSet<Pid>,
+}
+
+#[cfg(windows)]
+impl HijackWatch {
+    /// A command line may not be readable yet, or never.
+    const TRIES: u32 = 3;
+
+    fn new() -> Self {
+        Self {
+            trust: crate::browser_shield::Trust::any_browser(),
+            seen: Default::default(),
+            reported: Default::default(),
+        }
+    }
+
+    /// Look at the browsers in `sys` that are new since the last time.
+    fn check(&mut self, sys: &mut System, log: &EventLog) {
+        use sysinfo::{ProcessRefreshKind, UpdateKind};
+        self.seen.retain(|(pid, started), _| sys.process(*pid).is_some_and(|p| p.start_time() == *started));
+        self.reported.retain(|pid| self.seen.keys().any(|(p, _)| p == pid));
+        let fresh = |p: &&sysinfo::Process| {
+            can_be_remote_controlled(&p.name().to_string_lossy())
+                && self.seen.get(&(p.pid(), p.start_time())).is_none_or(|&tries| tries < Self::TRIES)
+        };
+        let pids: Vec<Pid> = sys.processes().values().filter(fresh).map(|p| p.pid()).collect();
+        if pids.is_empty() {
+            return;
+        }
+        let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, kind);
+        let real = crate::browsers::user_data_dirs();
+        for pid in pids {
+            let Some(process) = sys.process(pid) else { continue };
+            let args: Vec<String> = process.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let tries = self.seen.entry((pid, process.start_time())).or_default();
+            *tries = if args.is_empty() { *tries + 1 } else { Self::TRIES };
+            // A browser hands some of its flags on to its own helpers.
+            let helper = process.parent().is_some_and(|p| self.reported.contains(&p));
+            if !is_hijack_launch(&args, &real) {
+                continue;
+            }
+            self.reported.insert(pid);
+            if !helper {
+                let name = process.name().to_string_lossy().into_owned();
+                self.report(pid.as_u32(), &name, process.parent().map(|p| p.as_u32()), log);
+            }
+        }
+    }
+
+    /// Contain who started the browser, if that is no trusted program, and tell
+    /// the user. The browser itself is never frozen.
+    fn report(&mut self, pid: u32, name: &str, parent: Option<u32>, log: &EventLog) {
+        use crate::browser_shield::Verdict;
+        let started = platform::find_process(pid).map_or(0, |p| p.started);
+        let parent = parent.and_then(|p| Some((p, real_parent(platform::find_process(p), started)?)));
+        let launcher = match parent {
+            None => Launcher::Gone,
+            Some((parent, stamp)) => {
+                let exe = stamp.exe.as_deref();
+                let who = exe.map_or_else(|| format!("pid {parent}"), |e| e.rsplit('\\').next().unwrap_or(e).to_string());
+                let trust = &mut self.trust;
+                let mut verdict = |pid, name: &str, exe: Option<&std::path::Path>| trust.verdict(pid, name, exe);
+                if parent == std::process::id()
+                    || verdict(parent, &who, exe.map(std::path::Path::new)) != Verdict::Intruder
+                {
+                    Launcher::Known(who)
+                } else {
+                    let reader = incident::Reader { pid: parent, exe, started: Some(stamp.started) };
+                    let what = format!("{name} uzaktan denetime açık başlatıldı");
+                    let mut protected = |p: u32, name: &str, exe: Option<&std::path::Path>| {
+                        p == pid || verdict(p, name, exe) != Verdict::Intruder
+                    };
+                    let done = incident::shared().contain(&reader, &what, &mut protected, log);
+                    match incident::shared().is_frozen(parent) {
+                        true => Launcher::Contained(who, done.id),
+                        false => Launcher::Known(who),
+                    }
+                }
+            }
+        };
+        log.urgent("watchdog", hijack_text(name, pid, &launcher));
+    }
+}
+
 /// Run the watchdog loop until `stop` is set. On each tick it scans and reports
 /// findings; if `auto_kill` is set, confirmed terminations happen automatically.
 pub fn run(
@@ -183,8 +322,12 @@ pub fn run(
         format!("process watchdog started (period {:?}, auto_kill={auto_kill})", period),
     );
     let mut known_pids: std::collections::HashSet<u32> = Default::default();
+    #[cfg(windows)]
+    let mut hijacks = HijackWatch::new();
     while !stop.load(Ordering::Relaxed) {
         let findings = scan_once(&mut sys, db);
+        #[cfg(windows)]
+        hijacks.check(&mut sys, log);
         for f in &findings {
             // Only shout once per pid, so the log isn't flooded each tick.
             if known_pids.insert(f.pid) {
@@ -391,5 +534,40 @@ mod tests {
     fn arguments_after_double_dash_are_not_flags() {
         assert!(!hijack(&["--", "--remote-debugging-pipe"]));
         assert!(hijack(&["--remote-debugging-pipe", "--", r"--user-data-dir=C:\Temp\p"]));
+    }
+
+    #[test]
+    fn programs_with_a_debugging_port_are_known_by_name() {
+        for name in ["chrome.exe", "MSEDGE.EXE", "brave.exe", "vivaldi.exe", "opera.exe", "Discord.exe", "DiscordPTB.exe"] {
+            assert!(can_be_remote_controlled(name), "{name}");
+        }
+        for name in ["firefox.exe", "chrome", "chrome.exe.exe", "chromedriver.exe", "node.exe", ""] {
+            assert!(!can_be_remote_controlled(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_parent_is_only_blamed_if_it_was_there_first() {
+        let stamp = |started| Some(ProcessStamp { exe: Some("x.exe".into()), started });
+        assert!(real_parent(stamp(100), 200).is_some());
+        assert!(real_parent(stamp(200), 200).is_some());
+        // The pid of the real parent was given to a newer process.
+        assert!(real_parent(stamp(300), 200).is_none());
+        assert!(real_parent(None, 200).is_none());
+        // Nothing is known, so nobody is blamed.
+        assert!(real_parent(stamp(0), 200).is_none());
+        assert!(real_parent(stamp(100), 0).is_none());
+    }
+
+    #[test]
+    fn the_hijack_alert_asks_to_close_the_browser() {
+        for launcher in [Launcher::Gone, Launcher::Known("explorer.exe".into()), Launcher::Contained("evil.exe".into(), 3)] {
+            let text = hijack_text("chrome.exe", 42, &launcher);
+            assert!(text.contains("chrome.exe") && text.contains("42") && text.contains("Tarayıcıyı hemen kapat"), "{text}");
+        }
+        let text = hijack_text("chrome.exe", 42, &Launcher::Contained("evil.exe".into(), 3));
+        assert!(text.contains("evil.exe") && text.contains("olay 3"), "{text}");
+        let forged = hijack_text("chrome.exe", 42, &Launcher::Known("a\nb".into()));
+        assert!(!forged.contains('\n'));
     }
 }

@@ -9,7 +9,7 @@ use shield667::browser_shield::{live_state, run_all, LiveState, Trust, Verdict};
 use shield667::browsers::{Family, Installed};
 use shield667::platform::{self, Contained};
 use shield667::winaudit::{protected_state_dir, AuditSetup};
-use shield667::{incident, trusted, EventLog};
+use shield667::{incident, trusted, watchdog, EventLog, ThreatDb};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -287,6 +287,39 @@ fn a_trusted_process_goes_on() {
     let _ = fs::remove_file(list);
     assert_eq!(lines, ["on", "done"]);
     assert!(closed, "{}", f.story());
+}
+
+#[test]
+fn a_browser_opened_for_remote_control_freezes_its_launcher() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    // `cmd` posing as Chrome, started by PowerShell. The flag is only a remark.
+    let dir = tempfile::tempdir().unwrap();
+    let chrome = dir.path().join("chrome.exe");
+    fs::copy(Path::new(&std::env::var_os("ComSpec").unwrap()), &chrome).unwrap();
+    let (log, stop) = (EventLog::new(false), Arc::new(AtomicBool::new(false)));
+    let watchdog = {
+        let (log, stop, db) = (log.clone(), stop.clone(), ThreatDb::embedded().unwrap());
+        std::thread::spawn(move || watchdog::run(&db, &log, Duration::from_millis(500), false, stop))
+    };
+    let script = "$i = [Diagnostics.ProcessStartInfo]::new($env:P,
+                    '/d /c ping -n 120 127.0.0.1 & rem --remote-debugging-port=9222');
+                  $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true;
+                  say ([Diagnostics.Process]::Start($i).Id); [Threading.Thread]::Sleep(60000)";
+    let launcher = Reader::start(script, &chrome);
+    let browser: u32 = launcher.line().parse().unwrap();
+    let alerts = || log.snapshot().iter().filter(|e| e.message.contains("uzaktan denetime açık")).count();
+    let start = Instant::now();
+    while alerts() == 0 && start.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // More rounds must not repeat it.
+    std::thread::sleep(Duration::from_secs(2));
+    stop.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+    let frozen = [launcher.pid(), browser].map(|pid| incident::shared().is_frozen(pid));
+    let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &browser.to_string()]).output();
+    let story: String = log.snapshot().iter().map(|e| format!("\n  {e}")).collect();
+    assert_eq!((alerts(), frozen), (1, [true, false]), "{story}");
 }
 
 #[test]

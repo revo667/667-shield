@@ -148,6 +148,12 @@ fn candidates() -> Vec<Candidate> {
     v
 }
 
+/// The real data folders of the Chromium-based programs, installed or not.
+#[cfg(windows)]
+pub fn user_data_dirs() -> Vec<PathBuf> {
+    candidates().into_iter().filter_map(|c| c.chromium_user_data).collect()
+}
+
 /// Chromium secret files across all profiles of a user-data dir. A profile is a
 /// direct child directory (`Default`, `Profile 1`, …) or, as in Opera, the
 /// user-data dir itself.
