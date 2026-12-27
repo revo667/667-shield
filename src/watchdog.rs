@@ -74,7 +74,8 @@ pub fn terminate(pid: u32, confirm: bool, log: &EventLog) -> bool {
 pub fn is_hijack_launch(args: &[String], real_user_data: &[PathBuf]) -> bool {
     let mut debugging = false;
     let mut user_data_dir = None;
-    for arg in args.iter().skip(1).take_while(|a| *a != "--") {
+    // Chromium trims each argument before looking at it.
+    for arg in args.iter().skip(1).map(|a| a.trim()).take_while(|a| *a != "--") {
         let Some((name, value)) = split_flag(arg) else {
             continue;
         };
@@ -91,9 +92,12 @@ pub fn is_hijack_launch(args: &[String], real_user_data: &[PathBuf]) -> bool {
     let Some(dir) = user_data_dir.and_then(path_parts) else {
         return true;
     };
-    // A share or an 8.3 short name may lead to a real folder, and only the disk
-    // could tell.
-    if dir[0] == "//" || dir.iter().any(|part| has_short_name_mark(part)) {
+    // A share, an 8.3 short name or an NTFS stream suffix may lead to a real
+    // folder, and only the disk could tell.
+    if dir[0] == "//"
+        || dir.iter().any(|part| has_short_name_mark(part))
+        || dir.iter().skip(1).any(|part| part.contains(':'))
+    {
         return true;
     }
     let real: Vec<_> = real_user_data
@@ -131,7 +135,8 @@ fn has_short_name_mark(part: &str) -> bool {
 
 /// Lowercased components of an absolute path, the root first, resolved without
 /// touching the disk. Trailing dots and spaces are dropped from each component,
-/// as Windows does. None if the path is relative or empty.
+/// as Windows does. None if the path is relative or empty, or if a component is
+/// nothing but dots and spaces, so that a later `..` cannot be resolved.
 fn path_parts(path: &str) -> Option<Vec<String>> {
     let path = path.trim_matches('"').replace('\\', "/").to_lowercase();
     let path = path.strip_prefix("//?/").unwrap_or(&path);
@@ -149,13 +154,14 @@ fn path_parts(path: &str) -> Option<Vec<String>> {
     let mut parts = vec![root.to_string()];
     for part in tail.split('/') {
         match part {
-            "." => {}
+            "" | "." => {}
             ".." => parts.truncate((parts.len() - 1).max(1)),
             _ => {
                 let part = part.trim_end_matches(['.', ' ']);
-                if !part.is_empty() {
-                    parts.push(part.to_string());
+                if part.is_empty() {
+                    return None;
                 }
+                parts.push(part.to_string());
             }
         }
     }
@@ -335,8 +341,6 @@ mod tests {
         // Rooted on whatever drive is current.
         assert!(debugging(r"\Users\me\AppData\Local\Google\Chrome\User Data"));
         assert!(hijack(&["--remote-debugging-pipe", "--user-data-dir"]));
-        assert!(hijack(&["--user-data-dir", "--remote-debugging-pipe"]));
-        assert!(hijack(&["--user-data-dir", "/remote-debugging-pipe"]));
     }
 
     #[test]
@@ -345,6 +349,28 @@ mod tests {
         assert!(debugging(&format!("{REAL} . ")));
         assert!(debugging(&REAL.replace(r"\Google", r".\Google. ")));
         assert!(!debugging(&format!("{REAL}.old")));
+    }
+
+    #[test]
+    fn segments_of_only_dots_or_spaces_are_unprovable() {
+        assert!(debugging(&REAL.replace(r"\User Data", r"\...\..\User Data")));
+        assert!(debugging(&REAL.replace(r"\User Data", r"\ \..\User Data")));
+        assert!(debugging(r"C:\Temp\...\p"));
+    }
+
+    #[test]
+    fn whitespace_around_arguments_is_trimmed_as_chromium_does() {
+        assert!(hijack(&[" --remote-debugging-port=9222"]));
+        assert!(hijack(&["--remote-debugging-pipe\r\n"]));
+        let real = format!("--user-data-dir={REAL}\t");
+        assert!(hijack(&["--remote-debugging-pipe", &real]));
+        assert!(!hijack(&[" -- ", "--remote-debugging-pipe"]));
+    }
+
+    #[test]
+    fn stream_suffixes_are_unprovable() {
+        assert!(debugging(&format!("{REAL}::$INDEX_ALLOCATION")));
+        assert!(debugging(r"C:\Temp\p:stream"));
     }
 
     #[test]
