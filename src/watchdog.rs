@@ -2,7 +2,7 @@
 //! indicators and (on confirmation) terminate them.
 
 use crate::log::EventLog;
-use crate::platform;
+use crate::{incident, platform};
 use crate::threat_db::ThreatDb;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -197,7 +197,10 @@ pub fn run(
                 }
                 // Contain immediately so it cannot exfiltrate while the user
                 // decides what to do (reversible: resume / unblock / release).
-                platform::contain_process(f.pid, f.exe.as_deref(), log);
+                // Browser Shield may have frozen it already.
+                if !incident::shared().is_frozen(f.pid) {
+                    platform::contain_process(f.pid, f.exe.as_deref(), log);
+                }
                 if auto_kill {
                     terminate(f.pid, true, log);
                 }

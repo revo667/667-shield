@@ -7,9 +7,10 @@
 //! in the library modules; this file is only presentation + control.
 
 use crate::browsers::Installed;
+use crate::incident::{Incident, Incidents};
 use crate::log::EventLog;
 use crate::{
-    browser_shield, browsers, clipboard, deception, dpi, hosts, inspector, platform,
+    browser_shield, browsers, clipboard, deception, dpi, hosts, incident, inspector, platform,
     shell_integration, watchdog, ThreatDb,
 };
 use serde_json::{json, Value};
@@ -300,6 +301,8 @@ impl App {
                 "deception": { "on": decep.active, "supported": decep.supported },
                 "hosts": { "on": hosts_count > 0, "count": hosts_count },
             },
+            "live": live_json(&browser_shield::live_state(), self.slow.root_guard),
+            "incidents": incident::shared().list().iter().map(incident_json).collect::<Vec<_>>(),
             "shell": { "supported": shell.supported, "installed": shell.installed },
             "browsers": browsers,
             "selected": sel,
@@ -329,6 +332,54 @@ impl App {
             "quarantined": self.quarantined,
             "log": log,
         })
+    }
+}
+
+/// Is the protection live, and if not, why. `root_guard` is the mode of the
+/// macOS guard daemon, which does the watching when it is installed.
+fn live_json(state: &browser_shield::LiveState, root_guard: Option<&str>) -> Value {
+    use browser_shield::LiveState::*;
+    let (state, reason) = match (state, root_guard) {
+        (_, Some("live")) | (Live, None) => ("live", None),
+        (Polling(why), _) => ("polling", Some(why.as_str())),
+        (_, Some(_)) => ("polling", None),
+        (Off, None) => ("off", None),
+    };
+    json!({ "state": state, "reason": reason })
+}
+
+/// An incident for the dashboard. The names in it were chosen by the program
+/// that was caught. Holds everything [`crate::trusted::Open`] needs.
+fn incident_json(i: &Incident) -> Value {
+    json!({
+        "id": i.id,
+        "time": i.time,
+        "pid": i.pid,
+        "started": i.reader_started(),
+        "exe": i.exe,
+        "files": i.files,
+        "outcome": i.outcome,
+        "frozen": i.frozen(),
+        "open": i.open,
+        "ending": i.ending,
+        "text": i.user_text(),
+    })
+}
+
+/// `POST /api/incident`. Ending a program is all the dashboard can do: trusting
+/// one needs an administrator, so it is left to `shield667 trust`.
+fn incident_action(body: &Value, incidents: &Incidents, log: &EventLog) -> Value {
+    let id = body.get("id").and_then(Value::as_u64);
+    let result = match (id, body.get("action").and_then(Value::as_str)) {
+        (Some(id), Some("terminate")) => incidents.terminate(id, log).map_err(|e| e.to_string()),
+        (Some(_), Some("trust")) => {
+            Err("Panelden güvenilemez. Yönetici komut satırında: shield667 trust <olay no>".to_string())
+        }
+        _ => Err("Geçersiz istek.".to_string()),
+    };
+    match result {
+        Ok(killed) => json!({ "ok": true, "killed": killed }),
+        Err(error) => json!({ "ok": false, "error": error }),
     }
 }
 
@@ -415,6 +466,16 @@ pub fn running_incidents() -> Option<Vec<crate::trusted::Open>> {
     let state: Value = state.into_json().ok()?;
     let open = state.get("incidents")?.as_array()?.iter().filter(|i| i["open"] == true);
     Some(open.filter_map(|i| serde_json::from_value(i.clone()).ok()).collect())
+}
+
+/// Tell the running dashboard that a process was resumed from the command line,
+/// so that it does not go on counting it as frozen.
+#[cfg(windows)]
+pub fn tell_resumed(pid: u32) {
+    if let Some((agent, url, token)) = running_api() {
+        let body = json!({ "pid": pid, "action": "resumed" });
+        let _ = agent.post(&format!("{url}/api/freeze")).set(TOKEN_HEADER, &token).send_json(body);
+    }
 }
 
 /// Where to call the API of a running dashboard, and the token its page holds.
@@ -594,16 +655,27 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 let action = b.get("action").and_then(|v| v.as_str()).unwrap_or("freeze");
                 if let Some(pid) = b.get("pid").and_then(|v| v.as_u64()) {
                     let pid = pid as u32;
-                    let r = if action == "resume" {
-                        platform::resume_process(pid, &app.log)
-                    } else {
-                        platform::suspend_process(pid, &app.log)
+                    let r = match action {
+                        "resume" => platform::resume_process(pid, &app.log)
+                            .map(|()| incident::shared().mark_resumed(pid)),
+                        // Done already by `shield667 resume`.
+                        "resumed" => {
+                            incident::shared().mark_resumed(pid);
+                            Ok(())
+                        }
+                        // Freezing twice would take two resumes on Windows.
+                        _ if incident::shared().is_frozen(pid) => Ok(()),
+                        _ => platform::suspend_process(pid, &app.log),
                     };
                     if let Err(e) = r {
                         app.log.warn("edr", e.to_string());
                     }
                 }
                 json_response(&json!({"ok": true}))
+            }
+            (Method::Post, "/api/incident") => {
+                let b = body_json(&mut req);
+                json_response(&incident_action(&b, incident::shared(), &app.log))
             }
             (Method::Post, "/api/shell") => {
                 let b = body_json(&mut req);
@@ -736,5 +808,59 @@ mod tests {
         let (a, b) = (new_token().unwrap(), new_token().unwrap());
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
+    }
+
+    /// Record a reader that had already exited.
+    fn gone_reader(all: &Incidents, log: &EventLog) -> u64 {
+        let done = platform::Containment {
+            outcome: platform::Contained::AlreadyGone { frozen: Vec::new() },
+            processes: Vec::new(),
+        };
+        all.add(0x7fff_fff0, r"C:\Games\CoolGame.exe", "Cookies", done, log)
+    }
+
+    #[test]
+    fn an_incident_is_shown_with_its_text_and_understood_by_the_trust_command() {
+        let (all, log) = (Incidents::new(), EventLog::new(false));
+        let id = gone_reader(&all, &log);
+        let shown = incident_json(&all.list()[0]);
+        assert_eq!(shown["id"], id);
+        assert_eq!(shown["open"], true);
+        assert_eq!(shown["files"], json!(["Cookies"]));
+        assert!(shown["text"].as_str().unwrap().contains("Çerezlerin okunmuş olabilir"));
+        let open: crate::trusted::Open = serde_json::from_value(shown).unwrap();
+        assert_eq!(vec![open], crate::trusted::Open::all(&all));
+    }
+
+    #[test]
+    fn the_panel_can_end_a_program_but_not_trust_it() {
+        let (all, log) = (Incidents::new(), EventLog::new(false));
+        let id = gone_reader(&all, &log);
+        for bad in [
+            json!({"id": id, "action": "trust"}),
+            json!({"id": id}),
+            json!({"action": "terminate"}),
+            json!({"id": id + 1, "action": "terminate"}),
+            Value::Null,
+        ] {
+            let answer = incident_action(&bad, &all, &log);
+            assert_eq!(answer["ok"], false, "{bad}");
+            assert!(answer["error"].is_string(), "{bad}");
+            assert!(all.list()[0].open, "{bad}");
+        }
+        assert_eq!(incident_action(&json!({"id": id, "action": "terminate"}), &all, &log), json!({"ok": true, "killed": []}));
+        assert!(!all.list()[0].open);
+    }
+
+    #[test]
+    fn live_state_is_told_with_its_reason() {
+        use browser_shield::LiveState::*;
+        assert_eq!(live_json(&Live, None), json!({"state": "live", "reason": null}));
+        assert_eq!(live_json(&Polling("x".into()), None), json!({"state": "polling", "reason": "x"}));
+        assert_eq!(live_json(&Off, None), json!({"state": "off", "reason": null}));
+        // On macOS another process guards.
+        assert_eq!(live_json(&Off, Some("live"))["state"], "live");
+        assert_eq!(live_json(&Off, Some("polling"))["state"], "polling");
+        assert_eq!(live_json(&Off, Some("starting"))["state"], "polling");
     }
 }

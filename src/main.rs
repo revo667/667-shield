@@ -54,6 +54,7 @@ fn main() {
         "resume" => cmd_freeze(rest, &log, false),
         "contain" => cmd_contain(rest, &log),
         "unblock" => cmd_unblock(rest, &log),
+        "trust" => cmd_trust(rest, &log),
         "panic" => cmd_panic(rest, &db, &log),
         "help" | "-h" | "--help" => {
             print_help();
@@ -415,6 +416,35 @@ fn cmd_freeze(rest: &[String], log: &EventLog, freeze: bool) -> i32 {
         platform::resume_process(pid, log)
     };
     match r {
+        Ok(()) => {
+            #[cfg(windows)]
+            if !freeze {
+                shield667::webui::tell_resumed(pid);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e:#}");
+            1
+        }
+    }
+}
+
+/// Vouch for a program that Browser Shield stopped.
+fn cmd_trust(rest: &[String], log: &EventLog) -> i32 {
+    let pos = positional(rest);
+    let Some(target) = pos.first() else {
+        eprintln!("kullanım: shield667 trust <olay no | program yolu>");
+        return 2;
+    };
+    #[cfg(windows)]
+    let result = shield667::trusted::run(target, has_flag(rest, "--confirm"), log);
+    #[cfg(not(windows))]
+    let result = {
+        let _ = (target, log);
+        Err::<(), _>(std::io::Error::other("trust komutu yalnızca Windows'ta kullanılabilir."))
+    };
+    match result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e:#}");
@@ -530,6 +560,8 @@ containment / response
   freeze <pid> / resume <pid>      suspend/resume a process
   contain <pid> [exe]        freeze a process AND cut its internet (stop exfil)
   unblock <exe-path>         restore internet for a program contained earlier
+  trust <olay no | exe>      Windows: durdurulan bir programa güven, devam ettir ve
+                             internetini aç (yönetici ister; dosya değişirse güven kalkar)
   panic --confirm            emergency quarantine; 'panic release' to undo
 "#
     );
