@@ -457,13 +457,19 @@ pub fn running_instance() -> Option<String> {
     })
 }
 
+/// Unverified status reported by the running dashboard.
+#[cfg(windows)]
+pub fn running_state() -> Option<Value> {
+    let (agent, url, token) = running_api()?;
+    let state = agent.get(&format!("{url}/api/state")).set(TOKEN_HEADER, &token).call().ok()?;
+    state.into_json().ok()
+}
+
 /// The open incidents of the 667 Shield running on this machine, asked over
 /// its dashboard. Any program could answer in its place, so this is not proof.
 #[cfg(windows)]
 pub fn running_incidents() -> Option<Vec<crate::trusted::Open>> {
-    let (agent, url, token) = running_api()?;
-    let state = agent.get(&format!("{url}/api/state")).set(TOKEN_HEADER, &token).call().ok()?;
-    let state: Value = state.into_json().ok()?;
+    let state = running_state()?;
     let open = state.get("incidents")?.as_array()?.iter().filter(|i| i["open"] == true);
     Some(open.filter_map(|i| serde_json::from_value(i.clone()).ok()).collect())
 }

@@ -154,6 +154,38 @@ fn cmd_service(r: anyhow::Result<()>) -> i32 {
     }
 }
 
+// The dashboard owns the guard. This CLI process has no monitor of its own.
+#[cfg(any(windows, test))]
+fn dashboard_protection(state: &serde_json::Value) -> String {
+    let live = &state["live"];
+    match (state["guards"]["shield"]["on"].as_bool(), live["state"].as_str()) {
+        (Some(true), Some("live")) => "Canlı koruma".into(),
+        (Some(true), Some("polling")) => {
+            let why = live["reason"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("neden belirtilmedi");
+            // A local process could impersonate the dashboard. Keep terminal controls out.
+            let why: String = why.chars().filter(|c| !c.is_control()).take(300).collect();
+            format!("Sınırlı koruma — {why}")
+        }
+        (Some(false), _) => "Koruma kapalı".into(),
+        (Some(true), Some("off")) => "İzleme etkin değil".into(),
+        _ => "Durum alınamadı".into(),
+    }
+}
+
+#[test]
+fn dashboard_protection_requires_active_live_guard() {
+    let mut state = serde_json::json!({
+        "guards": {"shield": {"on": true}},
+        "live": {"state": "polling", "reason": "yönetici izni yok"}
+    });
+    assert_eq!(dashboard_protection(&state), "Sınırlı koruma — yönetici izni yok");
+    state["live"]["state"] = "live".into();
+    assert_eq!(dashboard_protection(&state), "Canlı koruma");
+    state["guards"]["shield"]["on"] = false.into();
+    assert_eq!(dashboard_protection(&state), "Koruma kapalı");
+    assert_eq!(dashboard_protection(&serde_json::Value::Null), "Durum alınamadı");
+}
+
 fn cmd_status(db: &ThreatDb) -> i32 {
     banner();
     println!("signatures: v{} ({} C2 domains, {} ports)", db.version, db.c2_domains.len(), db.c2_ports.len());
@@ -179,6 +211,12 @@ fn cmd_status(db: &ThreatDb) -> i32 {
         for f in &findings {
             println!("  ! pid={} {} — {}", f.pid, f.name, f.reason);
         }
+    }
+
+    #[cfg(windows)]
+    match shield667::webui::running_state() {
+        Some(state) => println!("Browser Shield (panel): {}", dashboard_protection(&state)),
+        None => println!("Browser Shield: Panele ulaşılamadı, durum bilinmiyor."),
     }
 
     #[cfg(target_os = "macos")]

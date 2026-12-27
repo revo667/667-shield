@@ -197,6 +197,7 @@ nav{display:flex; flex-direction:column; gap:2px}
           <div class="statline" id="statline"></div>
         </div>
       </div>
+      <div id="incidents"></div>
       <div class="grid g3" id="statCards"></div>
     </section>
 
@@ -204,20 +205,21 @@ nav{display:flex; flex-direction:column; gap:2px}
       <div class="grid g2">
         <div class="card">
           <div class="eyebrow">Adım 1</div>
-          <h3>Korunacak tarayıcı</h3>
-          <p class="hint">Bilgisayarında bulunan tarayıcılar. Birini seç; gizli dosyalarına (çerez, parola, anahtar) tarayıcı dışında bir şey dokunursa durdururuz.</p>
+          <h3>Tarayıcılar ve uygulamalar</h3>
+          <p class="hint" id="scopeHint">İzlenecek tarayıcıyı seç.</p>
           <div class="blist" id="blist"></div>
         </div>
         <div class="card">
           <div class="eyebrow">Adım 2</div>
           <h3>Browser Shield</h3>
-          <p class="hint">Açıkken: izinsiz bir program tarayıcının gizli dosyasına eriştiği an dondurulur ve interneti kesilir — okusa bile veriyi dışarı gönderemez.</p>
+          <p class="hint" id="shieldMode"></p>
+          <p class="hint">Şüpheli erişim okuma başladıktan sonra fark edilebilir. Verinin dışarı gönderilmesi her zaman önlenemez.</p>
           <div class="row">
             <div class="meta"><div class="t">Korumayı aç</div><div class="d" id="shieldSel">—</div></div>
             <input type="checkbox" class="sw" id="shieldSw">
           </div>
           <div class="row">
-            <div class="meta"><div class="t">Koruma modu</div><div class="d">Yakalanan programı sadece uyarmak yerine anında durdur</div></div>
+            <div class="meta"><div class="t">Koruma modu</div><div class="d">Şüpheli programı dondurmayı dene. Kapalıysa yalnızca uyar.</div></div>
             <input type="checkbox" class="sw" id="shieldArmed">
           </div>
           <div class="files" id="shieldFiles"></div>
@@ -358,6 +360,34 @@ async function refresh(){
 }
 function esc(t){return (t+"").replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
 
+function renderIncidents(items,windows){
+  const box=document.getElementById("incidents");
+  const cards=items.slice().sort((a,b)=>Number(b.open)-Number(a.open)||b.id-a.id).map(i=>`
+    <div class="card" style="margin-bottom:18px;overflow-wrap:anywhere">
+      <div class="eyebrow">${i.open?"Açık":"Kapalı"} olay #${i.id} · ${esc(i.time)} · PID ${i.pid}</div>
+      <h3><bdi>${esc(i.exe)}</bdi></h3>
+      <p>${esc(i.text)}</p>
+      <div class="files">${i.files.map(f=>`<div>› <bdi>${esc(f)}</bdi></div>`).join("")}</div>
+      ${i.open?`<button class="btn" data-end="${i.id}">İşlemleri sonlandır</button>
+        ${windows?`<p class="hint">Yalnızca programı doğruladıysan yönetici terminalinde <code>shield667 trust ${i.id}</code> ile izin verebilirsin.</p>`:""}`:""}
+    </div>`).join("");
+  // Keep keyboard focus while the dashboard polls.
+  if(box.lastCards===cards)return;
+  box.lastCards=cards;
+  box.innerHTML=cards;
+  box.querySelectorAll("[data-end]").forEach(button=>button.onclick=async()=>{
+    const id=Number(button.dataset.end);
+    if(!confirm(`#${id} numaralı olaydaki işlemler sonlandırılsın mı? Kaydedilmemiş veriler kaybolabilir.`))return;
+    button.disabled=true;
+    try{
+      const result=await post("/api/incident",{id,action:"terminate"});
+      if(!result?.ok)alert(result?.error||"İşlem doğrulanamadı.");
+      await refresh();
+    }catch{alert("Panele ulaşılamadı. Olay durumunu tekrar kontrol et.");}
+    finally{button.disabled=false;}
+  });
+}
+
 function render(){
   const s=STATE;
   // header
@@ -369,16 +399,25 @@ function render(){
   pb.classList.toggle("armed",s.quarantined);
   pb.textContent = s.quarantined?"● KARANTİNADA":"🚨 PANIK";
 
+  renderIncidents(s.incidents,s.platform==="windows");
+  const rg=s.guards.shield.root_guard;
+  const all=!!rg||s.platform==="windows";
+  const live=s.guards.shield.on&&s.live.state==="live";
+  const mode=live?"Canlı koruma":s.guards.shield.on?"Sınırlı koruma":"Browser Shield kapalı";
+  const detail=live?(s.guards.shield.armed?"Şüpheli erişimde programı dondurmayı dener.":"Yalnızca uyarı modu açık."):
+    s.guards.shield.on?(s.live.reason||(rg==="starting"?"Servis başlıyor.":rg?"Tam Disk Erişimi ayarını kontrol et.":"Canlı izleme doğrulanamadı.")):"İzlemeyi Browser Shield bölümünden açabilirsin.";
+  document.getElementById("shieldMode").textContent=mode+" · "+detail;
+  document.getElementById("scopeHint").textContent=all?"Kalkan açıkken tüm listedeki uygulamalar izlenir. Dosyaları görmek için birini seç.":"İzlenecek tarayıcıyı seç.";
   // ring
   const active=[s.guards.shield.on,s.guards.watchdog.on,s.guards.clipper.on].filter(Boolean).length;
   const total=3, C=465;
   document.getElementById("ringN").textContent=active;
   const arc=document.getElementById("ringArc");
   arc.style.strokeDashoffset=C-(C*active/total);
-  const col = s.quarantined?"var(--danger)": active===total?"var(--safe)": active>0?"var(--warn)":"#3A4A63";
+  const col = s.quarantined?"var(--danger)": live&&active===total?"var(--safe)": active>0?"var(--warn)":"#3A4A63";
   arc.style.stroke=col;
-  document.getElementById("heroState").textContent = s.quarantined?"Karantina": active===total?"Tam korumalı": active>0?"Kısmi koruma":"Hazır";
-  document.getElementById("heroDesc").textContent = active===total?"Tüm kalkanlar aktif. Tarayıcı bilgilerin izleniyor ve korunuyor.": active>0?"Bazı kalkanlar kapalı. Tam koruma için hepsini aç.":"Tarayıcı bilgilerini çalan yazılımlara karşı kalkanları aç.";
+  document.getElementById("heroState").textContent = s.quarantined?"Karantina": mode;
+  document.getElementById("heroDesc").textContent = (s.quarantined?mode+" · ":"")+detail;
   document.getElementById("statline").innerHTML=[
     ["Browser Shield",s.guards.shield.on],["Avcı",s.guards.watchdog.on],["Pano",s.guards.clipper.on],["DPI",s.dpi.running]
   ].map(([l,on])=>`<span class="chip"><span class="dot ${on?'on':'off'}"></span>${l}</span>`).join("");
@@ -394,13 +433,12 @@ function render(){
     <div class="bitem ${i===s.selected?'sel':''}" data-bi="${i}">
       <div class="ico">${esc(b.name[0])}</div>
       <div><div class="bn">${esc(b.name)}</div><div class="bf">${esc(b.family)} · ${b.files} gizli dosya</div></div>
-      <div class="pick">${i===s.selected?'● seçili':'seç'}</div>
+      <div class="pick">${i===s.selected?'● seçili':all?'incele':'seç'}</div>
     </div>`).join("") || '<div class="empty">Tarayıcı bulunamadı.</div>';
   document.querySelectorAll("[data-bi]").forEach(e=>e.onclick=async()=>{await post("/api/select",{index:+e.dataset.bi}); refresh();});
   const sel=s.browsers[s.selected];
-  const rg=s.guards.shield.root_guard;
-  document.getElementById("shieldSel").textContent = rg
-    ? ("Root servisi koruyor: tüm tarayıcılar, "+(rg==="live"?"canlı izleme":rg==="polling"?"yoklama modu (Tam Disk Erişimi yok, bkz. 667shield status)":"başlıyor…"))
+  document.getElementById("shieldSel").textContent = all
+    ? (rg?"Root servisi · ":"")+"Listelenen tüm uygulamalar"
     : (sel?("Seçili: "+sel.name):"Önce bir tarayıcı seç");
   document.getElementById("shieldSw").checked=s.guards.shield.on;
   document.getElementById("shieldArmed").checked=s.guards.shield.armed;

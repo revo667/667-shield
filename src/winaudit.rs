@@ -16,7 +16,7 @@ pub struct ReadEvent {
     pub exe: String,
     pub file: String,
     /// `file` may contain a short (8.3) name that could not be written out, so
-    /// it cannot be compared with a guarded path: treat the read as suspicious.
+    /// it cannot be compared with a guarded path: do not attribute it to a profile.
     pub unresolved: bool,
 }
 

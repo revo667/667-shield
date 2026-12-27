@@ -246,16 +246,6 @@ impl Incidents {
         same.then(|| incident.frozen_at.map(|at| at.elapsed()).unwrap_or_default())
     }
 
-    /// A process we froze reads files again: some other program resumed it.
-    /// Resuming it here as well makes sure that no suspension of ours is left,
-    /// so that it can be frozen anew and one resume still wakes it.
-    pub fn resumed_elsewhere(&self, pid: u32, log: &EventLog) {
-        if self.is_frozen(pid) {
-            let _ = platform::resume_process(pid, log);
-            self.mark_resumed(pid);
-        }
-    }
-
     /// Note another file in an open incident.
     pub fn note_file(&self, id: u64, file: &str) {
         if let Ok(incident) = self.lock().open(id) {
@@ -830,8 +820,9 @@ mod tests {
         assert_ne!(other.id, first.id);
         assert!(matches!(all.list()[0].outcome, Contained::AlreadyGone { .. }));
 
-        // Resumed by another program: frozen again on its next read.
-        all.resumed_elsewhere(pid, &log);
+        // Explicitly resumed: frozen again on its next read.
+        platform::resume_process(pid, &log).unwrap();
+        all.mark_resumed(pid);
         assert!(!all.is_frozen(pid));
         let back = all.contain(&reader, "Web Data", &mut nobody, &log);
         assert_eq!((back.id, back.news), (first.id, true));

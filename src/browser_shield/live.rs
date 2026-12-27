@@ -342,9 +342,7 @@ mod windows {
     /// A process already reported is not reported (or contained) again for this
     /// long.
     const REALERT_AFTER: Duration = Duration::from_secs(10);
-    /// A frozen process cannot read. Events of reads from before arrive within
-    /// this time; later ones mean that somebody resumed it.
-    const LATE_EVENTS: Duration = Duration::from_secs(10);
+
 
     /// Guard `browsers` until `stop` is set.
     pub fn run(browsers: Vec<Installed>, armed: bool, log: &EventLog, period: Duration, stop: &Arc<AtomicBool>) {
@@ -583,7 +581,12 @@ mod windows {
 
         /// Somebody read a file.
         fn event(&mut self, event: ReadEvent) {
-            if !event.unresolved && !self.guarded.matches(&event.file) {
+            // The Security log includes unrelated audited files too.
+            if event.unresolved {
+                self.fall_back("dosyanın kısa adı çözülemedi".into());
+                return;
+            }
+            if !self.guarded.matches(&event.file) {
                 return;
             }
             // First of all: a moment later the pid may mean another process.
@@ -597,22 +600,18 @@ mod windows {
                 return;
             }
             let started = reader_started(&event.exe, live.as_ref(), || process_name(event.pid));
-            let mut access = Access {
+            let access = Access {
                 pid: event.pid,
                 name: event.exe.rsplit(['\\', '/']).next().unwrap_or_default().to_string(),
                 exe: Some(event.exe),
                 file: event.file,
                 started: Some(started),
             };
-            if event.unresolved {
-                access.file.push_str(" (kısa ad çözülemedi)");
-            }
-            if let Some(since) = incident::shared().frozen_for(access.pid, access.started) {
-                if since < LATE_EVENTS {
-                    incident::shared().add_file(access.pid, &access.file);
-                    return;
-                }
-                incident::shared().resumed_elsewhere(access.pid, self.log);
+            // Even a very late event may predate suspension. Never wake
+            // a process on the strength of a queued audit event.
+            if incident::shared().frozen_for(access.pid, access.started).is_some() {
+                incident::shared().add_file(access.pid, &access.file);
+                return;
             }
             if self.responder.is_due(&access) && self.trust.judge(&access, self.log) == Verdict::Intruder {
                 self.responder.respond(&access, &mut self.trust, self.log);

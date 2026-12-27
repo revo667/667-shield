@@ -16,7 +16,7 @@ the shield process itself idles around ~15 MB — a fraction of a commercial AV.
 
 | Layer | What it does |
 |-------|--------------|
-| **Browser Shield** | Watches a selected browser's secret files (Cookies, Login Data, Local State, …). When a process that is *not* the browser touches them, it alerts and (armed) **contains** that process: freezes it *and* cuts its internet, so a file it already read cannot be sent out. On macOS as root it sees every access live through Endpoint Security; otherwise it polls every 2 s and can miss a fast copy (see [Browser Shield on macOS](#browser-shield-on-macos)). Installed browsers are auto-detected, Zen included. |
+| **Browser Shield** | Watches sensitive files such as Cookies, Login Data and Local State. It alerts on untrusted readers and, when armed, attempts to freeze them and block network access. Live monitoring requires elevated rights on [Windows](#browser-shield-on-windows) and [macOS](#browser-shield-on-macos). Polling can miss fast copies. |
 | **Process Watchdog** | Scans running processes against a known stealer/dropper signature set; on a match it contains the process (freeze + internet cut) immediately, and optionally terminates it. |
 | **Exfil block** | Known anonymous upload/paste hosts that stealers use to ship stolen data (gofile, transfer.sh, api.telegram.org, …) are null-routed system-wide, alongside C2 domains. |
 | **Clipboard Clipper Guard** | Detects "clipper" malware swapping a copied BTC/ETH/TRON address for the attacker's, and restores the original. |
@@ -37,8 +37,8 @@ cargo build --release
 ```
 
 On Windows this produces `target\release\shield667.exe`. **Double-click it**:
-background protection starts (process watchdog, Browser Shield for the first
-detected browser, clipboard guard) and the dashboard opens in your browser. A
+background protection starts (process watchdog, Browser Shield for all detected
+browser profiles and Discord stores, clipboard guard) and the dashboard opens in your browser. A
 console window stays open showing what the shield does; closing it stops the
 protection. Opening the exe again while it runs just shows the dashboard of
 the running shield instead of starting a second one. Guards that change the
@@ -92,6 +92,33 @@ tiny in RAM. A legacy native window is still available behind a cargo feature
 
 Some actions need elevated rights: `hosts enable/disable`, the panic switch and
 Windows firewall rules require admin/root.
+
+### Browser Shield on Windows
+
+For live monitoring, close the foreground shield or run `shield667 stop` for a
+background instance. Start `shield667.exe run` **as administrator** under your
+usual account. Opening the executable again only reconnects to an existing
+dashboard. Normal login auto-start runs without elevation.
+
+Check the dashboard or run `shield667 status` in another terminal. The command
+reports the dashboard's monitoring mode. It cannot see a standalone
+`shield667 shield <browser>` session.
+
+- **Canlı koruma** means the guard verified that a test read appeared in the
+  Windows Security log (event 4663) and has live coverage for its targets.
+- **Sınırlı koruma** includes the reason, such as missing administrator
+  rights. The guard checks uncovered files every two seconds with Restart
+  Manager. A quick read and close can fall between checks.
+
+Live setup changes Windows file auditing and audit entries on monitored paths.
+Run `shield667 uninstall` as administrator after closing the shield to restore
+the saved settings. This also removes auto-start and the scan context menu.
+
+**Limits.** Windows reports reads after they happen. Data may already have left
+the computer before containment. Code injected into a trusted browser can
+evade detection, and malware with administrator rights can bypass the guard.
+The local dashboard and its status are accessible to local programs. They
+cannot establish that a compromised machine is safe.
 
 ### Browser Shield on macOS
 
@@ -179,7 +206,7 @@ protection and open the dashboard, as described above.
 | Capability | macOS / Linux | Windows |
 |------------|---------------|---------|
 | Browser detection, inspector, scanner, clipper, watchdog, webhook, hosts | ✅ | ✅ |
-| Browser Shield open-handle detection | ✅ macOS as root: live (Endpoint Security via `eslogger`); otherwise 2 s `lsof` polling | ✅ 2 s polling (Restart Manager) |
+| Browser Shield open-handle detection | ✅ macOS as root: live (Endpoint Security via `eslogger`); otherwise 2 s `lsof` polling | Live Security log events with administrator rights and a successful self-test, otherwise 2 s polling (Restart Manager) |
 | Browser Shield trust by code signature | ✅ macOS (`codesign`, Team ID); Linux: name + install folder | ✅ install folder + Authenticode signer (Zen: install folder only) |
 | Process freeze/resume | ✅ (SIGSTOP/CONT) | ✅ (`NtSuspendProcess`/`NtResumeProcess`) |
 | Panic network/DNS/session-lock | ✅ | ✅ |
