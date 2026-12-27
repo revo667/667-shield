@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 #[cfg(windows)]
-pub use native::{export, list_path, run};
+pub use native::{export, list_path, run, trust_open};
 
 /// File name of the list.
 pub const FILE: &str = "trusted.json";
@@ -377,18 +377,32 @@ mod native {
             }
         };
 
+        remember(&state, &exe, &incidents, target.parse::<u64>().is_ok(), log)
+    }
+
+    /// The dashboard already owns the incident. Never ask it over HTTP
+    /// from its own request handler or accept a path supplied by a caller.
+    pub fn trust_open(item: Open, log: &EventLog) -> Result<()> {
+        if !platform::is_elevated() {
+            bail!("Yönetici izni gerekli.");
+        }
+        let state = crate::winaudit::protected_state_dir()?;
+        remember(&state, &item.exe, std::slice::from_ref(&item), true, log)
+    }
+
+    fn remember(state: &Path, exe: &str, incidents: &[Open], by_id: bool, log: &EventLog) -> Result<()> {
         let path = state.join(FILE);
         let mut list = if path.exists() { read(&path, written_by_admins)? } else { List::default() };
         // Processes that have ended need no entry.
         list.processes.retain(|p| platform::find_process(p.pid).is_some_and(|now| now.started == p.started));
-        if is_shared_runtime(&exe) {
+        if is_shared_runtime(exe) {
             let running = |o: &&Open| {
                 o.started.is_some_and(|s| platform::find_process(o.pid).is_some_and(|now| now.started == s))
             };
             let Some((pid, started)) = incidents
                 .iter()
                 .find(running)
-                .filter(|_| target.parse::<u64>().is_ok())
+                .filter(|_| by_id)
                 .and_then(|o| Some((o.pid, o.started?)))
             else {
                 bail!(
@@ -399,8 +413,8 @@ mod native {
             list.trust_process(pid, started);
             println!("Yalnızca bu işleme güvenildi: {exe} (pid {pid}). Yeniden açılırsa tekrar denetlenir.");
         } else {
-            let sha256 = sha256_of(Path::new(&exe)).with_context(|| format!("program okunamadı: {exe}"))?;
-            list.trust_program(&exe, &sha256);
+            let sha256 = sha256_of(Path::new(exe)).with_context(|| format!("program okunamadı: {exe}"))?;
+            list.trust_program(exe, &sha256);
             println!("Güvenildi: {exe}\n  sha256 {sha256}\nDosya değişirse güven kalkar.");
         }
         replace(&path, &serde_json::to_vec_pretty(&list)?, create_readable)
@@ -417,7 +431,7 @@ mod native {
             }
         }
         // Fails when there is no rule, which is just as well.
-        if platform::unblock_process_network(&exe, log).is_err() {
+        if platform::unblock_process_network(exe, log).is_err() {
             log.info("trust", "bu program için internet engeli yok");
         }
         Ok(())

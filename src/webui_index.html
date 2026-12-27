@@ -190,6 +190,13 @@ nav{gap:5px}
 @media(max-width:820px){.app{display:block}.side{padding:12px;gap:12px}.navgroup{display:none}.nav-i{padding:10px}.brand{min-width:146px}.top{padding-top:14px}}
 @media(max-width:640px){.lower,.modules{grid-template-columns:1fr}.modules{gap:8px}.module .tile{display:grid}.hero{grid-template-columns:1fr}.inventory{padding-left:0;border:none}.row{flex-wrap:wrap}.top h1{font-size:19px}.top,.content{padding-inline:14px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.side{overflow:auto}
+.block{margin-top:16px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+.filePath{flex:1;min-width:180px;background:var(--bg);color:white;border:1px solid #444;border-radius:8px;padding:10px}
+.finding{border-top:1px solid var(--line);padding:13px 0;overflow-wrap:anywhere}
+.finding p,#fileMessage{color:var(--muted);font-size:13px;margin:6px 0 10px;overflow-wrap:anywhere}
+@media(min-width:821px) and (max-height:680px){.side{gap:14px;padding-block:12px}.nav-i{min-height:36px;padding-block:6px}.navgroup{padding-block:8px 4px}}
 </style>
 </head>
 <body>
@@ -232,7 +239,7 @@ nav{gap:5px}
         <div class="card safeopen">
           <div class="boxico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7 5l9 5"/></svg></div>
           <h3>Güvenli Aç</h3>
-          <p>Yalıtılmış ortam henüz hazır değil. Bir dosyayı çalıştırmadan inceleyebilirsin.</p>
+          <p id="openHint">Dosya araçlarına bağlanılıyor…</p>
           <button class="link" id="inspectLink">Dosya incele →</button>
         </div>
       </div>
@@ -353,6 +360,28 @@ nav{gap:5px}
       </div>
     </section>
 
+    <section class="content" data-sec="files">
+      <div class="card">
+        <div class="line"><h3>Dosya taraması</h3><button class="btn primary" id="scanAll">Sistemi tara</button></div>
+        <p id="fileStatus" class="hint" role="status">Bekçiye bağlanılıyor…</p>
+        <p class="hint">Tarama, erişilebilen dosyalarda bilinen şüpheli izleri arar. Atlanan dosyalar ve yeni tehditler olabilir.</p>
+        <div id="safeTools" hidden>
+          <div class="row"><div class="meta"><div class="t">Güvenli Aç</div><div class="d">EXE veya JAR dosyasını ayrı bir Windows hesabında çalıştırır. Ağ ve ekran erişimini engellemez. Yalnızca kaynağını bildiğin dosyaları aç.</div></div></div>
+          <div class="actions"><input class="filePath" id="safePath" aria-label="Dosyanın tam yolu" placeholder="Dosyanın tam yolunu gir"><button class="btn" id="safeLaunch">Güvenli Aç</button></div>
+        </div>
+        <div id="fileMessage" role="status"></div>
+      </div>
+      <div class="card block"><h3>Karantina</h3><p class="hint">Dosyaları geri yüklemeden önce kaynağını doğrula.</p><div id="quarantineRows"></div></div>
+      <div class="card block"><h3>İndirilenler ve tarama sonuçları</h3>
+        <p class="hint">Dosyaya güvenmek yalnızca bu oturumdaki aynı dosya içeriğinin uyarılarını susturur. Tarayıcı erişim izni vermez.</p>
+        <div id="fileRows"></div>
+      </div>
+    </section>
+    <section class="content" data-sec="monitor">
+      <p class="hint" id="monitorStatus" role="status"></p>
+      <p>Bu göstergeler inceleme amaçlıdır. Bir eşleşme tek başına zararlı yazılım kanıtı değildir.</p>
+      <div id="monitorRows"></div>
+    </section>
     <section class="content" data-sec="log">
       <div class="console">
         <div class="bar"><span class="d"></span> Canlı olay akışı <span style="flex:1"></span><span id="logCount"></span></div>
@@ -370,13 +399,15 @@ const NAV=[
   ["dpi","DPI Bypass",'<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="10" cy="17" r="1.6"/>'],
   ["response","Müdahale",'<path d="M12 2l9 4v6c0 5-4 9-9 10-5-1-9-5-9-10V6l9-4Z"/><path d="M12 8v5M12 16v.5"/>'],
   ["log","Olay geçmişi",'<path d="M4 5h16v14H4zM8 9h8M8 13h8M8 17h5"/>'],
+  ["files","Dosya güvenliği",'<path d="M5 3h6l3 3h6v15H4V3zM8 13l3 3 5-6"/>'],
+  ["monitor","Sistem izleme",'<path d="M2 12h5l3-9 4 18 3-9h5"/>'],
 ];
 let STATE=null, cur="panel";
 
 function iconSvg(p){return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`}
 function buildNav(){
   const n=document.getElementById("nav");
-  n.innerHTML=[NAV[0],NAV[1],NAV[2],NAV[5],NAV[4],NAV[3]].map(([id,label,ic])=>`${id==="panel"?'<div class="navgroup">KORUMA</div>':id==="response"?'<div class="navgroup">GELİŞMİŞ</div>':""}<button aria-label="${label}" class="nav-i${id===cur?' active':''}" data-go="${id}">${iconSvg(ic)}<span>${label}</span></button>`).join("");
+  n.innerHTML=[NAV[0],NAV[1],NAV[2],NAV[6],NAV[7],NAV[5],NAV[4],NAV[3]].map(([id,label,ic])=>`${id==="panel"?'<div class="navgroup">KORUMA</div>':id==="response"?'<div class="navgroup">GELİŞMİŞ</div>':""}<button aria-label="${label}" class="nav-i${id===cur?' active':''}" data-go="${id}">${iconSvg(ic)}<span>${label}</span></button>`).join("");
   n.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>go(b.dataset.go));
 }
 function go(id){
@@ -421,6 +452,7 @@ let lastRefresh=0, appliedRefresh=0;
 async function refresh(){
   const seq=++lastRefresh;
   const s=await api("/api/state",{signal:AbortSignal.timeout(4500),cache:"no-store"}).catch(()=>null);
+  if(s)await Promise.race([syncTools(s),new Promise(resolve=>setTimeout(resolve,2000))]);
   if(seq<appliedRefresh)return;
   appliedRefresh=seq;
   if(!s){
@@ -451,12 +483,20 @@ function renderIncidents(items,windows){
       <p>${esc(i.text)}</p>
       <div class="files">${i.files.map(f=>`<div>› <bdi>${esc(f)}</bdi></div>`).join("")}</div>
       ${i.open?`<button class="btn" data-end="${i.id}">İşlemleri sonlandır</button>
-        ${windows?`<p class="hint">Yalnızca programı doğruladıysan yönetici terminalinde <code>shield667 trust ${i.id}</code> ile izin verebilirsin.</p>`:""}`:""}
+        ${windows&&STATE.admin?`<button class="btn" data-trust="${Number(i.id)}">Güven ve devam ettir</button>`:""}
+        <p class="hint">Çerezlerin okunmuş olabilir. Tanımadığın erişimlerde güvenilir bir cihazdan oturumlarını kapat ve parolalarını değiştir.</p>`:""}
     </div>`).join("");
   // Keep keyboard focus while the dashboard polls.
   if(box.lastCards===cards)return;
   box.lastCards=cards;
   box.innerHTML=cards;
+  box.querySelectorAll("[data-trust]").forEach(button=>button.onclick=async()=>{
+    const item=STATE?.incidents.find(i=>i.open&&i.id===Number(button.dataset.trust));
+    if(!item||!confirm("Bu programa güvenip işlemleri devam ettir? Yalnızca doğruladığın programlara izin ver.\n"+item.exe))return;
+    const result=await post("/api/incident",{action:"trust",id:item.id,pid:item.pid,exe:item.exe});
+    if(!result?.ok)alert(result?.error||"İzin verilemedi.");
+    await refresh();
+  });
   box.querySelectorAll("[data-end]").forEach(button=>button.onclick=async()=>{
     const id=Number(button.dataset.end);
     if(!confirm(`#${id} numaralı olaydaki işlemler sonlandırılsın mı? Kaydedilmemiş veriler kaybolabilir.`))return;
@@ -491,6 +531,88 @@ el("primary").onclick=()=>{
   if(STATE.guards.shield.root_guard||!STATE.browsers.length||STATE.quarantined)go("browser");
   else el("shieldSw").click();
 };
+let toolQueue=Promise.resolve();
+const tools=window.webkit?.messageHandlers?.tools || (window.chrome?.webview && {
+  postMessage(body){
+    const send=()=>new Promise(resolve=>{
+      const bridge=window.chrome.webview;
+      const done=value=>{clearTimeout(timer);bridge.removeEventListener("message",receive);resolve(value)};
+      const receive=e=>{
+        if(typeof e.data!=="string"||!e.data.startsWith("tools:"))return;
+        done(e.data.slice(6));
+      };
+      const timer=setTimeout(()=>done("{}"),15000);
+      bridge.addEventListener("message",receive);
+      bridge.postMessage("tools:"+body);
+    });
+    toolQueue=toolQueue.then(send,send);
+    return toolQueue;
+  }
+});
+let legacyTools=false;
+async function syncTools(s){
+  legacyTools=!s.files&&!!tools;
+  if(!legacyTools)return;
+  try{
+    const extra=JSON.parse(await tools.postMessage("{}"));
+    s.files=extra.files;
+    s.monitor??=extra.monitor;
+  }catch{}
+}
+function fill(id,html){
+  const node=el(id);
+  if(node.previous===html)return;
+  node.previous=html;
+  node.innerHTML=html;
+}
+function renderTools(s){
+  const files=s.files, monitor=s.monitor;
+  const canLaunch=s.platform==="windows"&&s.admin===true;
+  el("safeTools").hidden=!canLaunch;
+  el("openHint").textContent=canLaunch?"EXE ve JAR dosyalarını ayrı bir Windows hesabında aç.":"Yalıtılmış açılış için Windows’ta yönetici yetkili bekçi gerekir.";
+  el("inspectLink").textContent=canLaunch?"Güvenli Aç →":"Dosya incele →";
+  el("inspectLink").onclick=()=>{go(canLaunch?"files":"response");el(canLaunch?"safePath":"inspPath").focus()};
+  el("scanAll").disabled=!files;
+  el("scanAll").textContent=files?.scanning?"Taramayı durdur":"Sistemi tara";
+  const missing="Bu özellik için arka plan servisini güncelle.";
+  el("fileStatus").textContent=files?[(files.watching?"İndirilenler izleniyor":"İndirme izleme kapalı"),files.scanning?"Tarama sürüyor":"Tarama beklemede",files.scanned+" tarandı",files.skipped+" atlandı"].join(" · "):missing;
+  const items=files?.items||[];
+  const row=f=>{
+    const button=(act,label)=>`<button class="btn" data-op="${act}" data-file="${Number(f.id)}">${label}</button>`;
+    return `<div class="finding"><bdi>${esc(f.path)}</bdi><p>${esc(f.reason)}</p><div class="actions">${f.quarantined?button("restore","Geri yükle"):
+        (f.can_quarantine?button("quarantine","Karantinaya al"):"")+
+        (f.sha256?(f.trusted?button("untrust","Güveni kaldır"):button("trust","Dosyaya güven")):"")+
+        (canLaunch&&/\.(exe|jar)$/i.test(f.path)?button("launch","Güvenli Aç"):"")}</div></div>`;
+  };
+  fill("quarantineRows",items.filter(f=>f.quarantined).map(row).join("")||"Karantinada dosya yok.");
+  fill("fileRows",items.filter(f=>!f.quarantined).map(row).join("")||"Henüz kayıt yok.");
+  el("monitorStatus").textContent=!monitor?missing:!monitor.ready?"Kontroller sürüyor…":"Son kontrol · "+new Date(monitor.scanned_at*1000).toLocaleTimeString("tr-TR");
+  fill("monitorRows",(monitor?.sections||[]).map(section=>`
+    <div class="card block"><div class="line"><h3>${esc(section.title)}</h3>
+    <small>${({ok:"Kontrol edildi",pending:"Bekliyor",limited:"Sınırlı",unavailable:"Kullanılamıyor"})[section.status]||"Bilinmiyor"} · ${Number(section.checked)} kayıt</small></div>
+    <p class="hint">${esc(section.detail)}</p>
+    ${section.findings.map(f=>`<div class="finding"><bdi>${esc(f.name)}</bdi> ${f.pid?"· PID "+Number(f.pid):""}<p>${esc(f.reason)}</p></div>`).join("")}</div>`).join(""));
+}
+async function fileAction(action,id,path){
+  const launch=action==="launch";
+  if(launch&&!path){el("fileMessage").textContent="Dosyanın tam yolunu gir.";return}
+  if(!["scan","stop"].includes(action)&&!confirm((launch?"Ayrı hesapta açılacak. Ağ ve ekran erişimi mümkün.":"Dosya işlemini onaylıyor musun?")+"\n"+path))return;
+  const data={action,id};
+  try{
+    el("fileMessage").textContent="İşlem bekleniyor…";
+    const result=launch?await post("/api/safe-open",{path}):legacyTools?JSON.parse(await tools.postMessage(JSON.stringify(data))):await post("/api/files",data);
+    el("fileMessage").textContent=result?.ok?(launch?"Ayrı hesapta başlatıldı.":"İstek kabul edildi."):(result?.error||"İşlem yapılamadı.");
+    await refresh();
+  }catch{el("fileMessage").textContent="İşlem doğrulanamadı."}
+}
+el("scanAll").onclick=()=>fileAction(STATE?.files?.scanning?"stop":"scan");
+el("safeLaunch").onclick=()=>fileAction("launch",null,el("safePath").value.trim().replace(/^"(.*)"$/,"$1"));
+document.querySelector('[data-sec="files"]').onclick=e=>{
+  const btn=e.target.closest("[data-file]");
+  const item=btn&&STATE?.files?.items.find(i=>i.id===Number(btn.dataset.file));
+  if(item)fileAction(btn.dataset.op,item.id,item.path);
+};
+
 function eventTitle(msg){
   if(msg.startsWith("clipboard clipper guard started"))return "Pano koruması başlatıldı";
   if(msg.startsWith("process watchdog started"))return "Süreç bekçisi başlatıldı";
@@ -549,6 +671,7 @@ function render(){
   document.getElementById("shieldMode").textContent=mode+" · "+detail;
   document.getElementById("scopeHint").textContent=all?"Kalkan açıkken tüm listedeki uygulamalar izlenir. Dosyaları görmek için birini seç.":"İzlenecek tarayıcıyı seç.";
   overview(s,live,rg);
+  renderTools(s);
   el("heroState").textContent=s.quarantined?"Karantina":mode;
   el("heroDesc").textContent=(s.quarantined?mode+" · ":"")+detail;
   // browser list

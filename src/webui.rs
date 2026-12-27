@@ -100,7 +100,15 @@ impl SlowStatus {
     }
 }
 
+fn elevated_panel() -> bool {
+    #[cfg(windows)]
+    return platform::is_elevated();
+    #[cfg(not(windows))]
+    false
+}
+
 struct App {
+    files: Option<crate::files::Center>,
     log: EventLog,
     db: ThreatDb,
     browsers: Vec<Installed>,
@@ -131,6 +139,7 @@ impl App {
         let browsers = browsers::detect_installed();
         log.info("ui", format!("{} browser(s) with protectable secrets", browsers.len()));
         Self {
+            files: (!elevated_panel()).then(|| crate::files::Center::new(log.clone())),
             log,
             db,
             browsers,
@@ -292,6 +301,9 @@ impl App {
             .collect();
         json!({
             "version": crate::VERSION,
+            "files": self.files.as_ref().map(crate::files::Center::state),
+            "monitor": crate::monitor::snapshot(),
+            "admin": elevated_panel(),
             "platform": crate::platform_label(),
             "rss_mb": rss,
             "signatures": { "c2": self.db.c2_domains.len(), "exfil": self.db.exfil_hosts.len(), "ports": self.db.c2_ports.len() },
@@ -371,14 +383,25 @@ fn incident_json(i: &Incident) -> Value {
     })
 }
 
-/// `POST /api/incident`. Ending a program is all the dashboard can do: trusting
-/// one needs an administrator, so it is left to `shield667 trust`.
+/// Elevated dashboard writes pass the one-time approval gate in serve().
 fn incident_action(body: &Value, incidents: &Incidents, log: &EventLog) -> Value {
     let id = body.get("id").and_then(Value::as_u64);
     let result = match (id, body.get("action").and_then(Value::as_str)) {
         (Some(id), Some("terminate")) => incidents.terminate(id, log).map_err(|e| e.to_string()),
-        (Some(_), Some("trust")) => {
-            Err("Panelden güvenilemez. Yönetici komut satırında: shield667 trust <olay no>".to_string())
+        #[cfg(windows)]
+        (Some(id), Some("trust")) => {
+            let item = crate::trusted::Open::all(incidents).into_iter().find(|i|
+                i.id == id && body["exe"] == i.exe && body["pid"] == i.pid);
+            let Some(item) = item else {
+                return json!({"ok":false,"error":"Açık olay doğrulanamadı."});
+            };
+            return match crate::trusted::trust_open(item, log) {
+                Ok(()) => {
+                    let _ = incidents.trust(id);
+                    json!({"ok":true})
+                }
+                Err(e) => json!({"ok":false,"error":e.to_string()}),
+            };
         }
         _ => Err("Geçersiz istek.".to_string()),
     };
@@ -602,6 +625,22 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 continue;
             }
             (Method::Get, "/api/state") => json_response(&app.state_json()),
+            (Method::Post, "/api/files") => json_response(&match &app.files {
+                Some(files) => files.action(&b),
+                None => json!({"ok":false,"error":"Dosya işlemleri için masaüstü panelini aç."}),
+            }),
+            (Method::Post, "/api/safe-open") => {
+                let file = std::path::Path::new(b["path"].as_str().unwrap_or_default());
+                let result = if elevated_panel() {
+                    crate::safe_open::launch(file)
+                } else {
+                    Err(anyhow::anyhow!("Güvenli Aç için Windows ve yönetici yetkili bekçi gerekli."))
+                };
+                json_response(&match result {
+                    Ok(()) => json!({"ok":true}),
+                    Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
+                })
+            }
             (Method::Post, "/api/select") => {
                 if let Some(i) = b.get("index").and_then(|v| v.as_u64()) {
                     if (i as usize) < app.browsers.len() {

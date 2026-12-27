@@ -35,6 +35,7 @@ fn main() {
         "run" if has_flag(rest, "--resident") => cmd_resident(),
         "run" => cmd_run(args.is_empty()),
         "ui" => cmd_ui(),
+        "desktop-tools" => desktop_tools(),
         "start" => cmd_service(shield667::service::start(&log)),
         "stop" => cmd_service(shield667::service::stop(&log)),
         "install" => cmd_service(shield667::service::install(&log)),
@@ -105,6 +106,31 @@ fn cmd_run(launched_bare: bool) -> i32 {
             1
         }
     }
+}
+
+// The unprivileged desktop owns this pipe. No paths or shell commands
+// are accepted here. Only the file center can resolve its own item ids.
+fn desktop_tools() -> i32 {
+    use std::io::{BufRead, Write};
+    use serde_json::{json, Value};
+    #[cfg(windows)]
+    if platform::is_elevated() {
+        return 2;
+    }
+    let center = shield667::files::Center::new(EventLog::new(false).with_desktop_alerts(true));
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(request) = serde_json::from_str::<Value>(&line) else { return 2 };
+        let response = if request.get("action").is_some() {
+            center.action(&request)
+        } else {
+            json!({"files":center.state(),"monitor":if cfg!(target_os="macos") {
+                shield667::monitor::snapshot()
+            } else { Value::Null }})
+        };
+        if writeln!(out, "{response}").and_then(|_| out.flush()).is_err() { break; }
+    }
+    0
 }
 
 fn cmd_ui() -> i32 {

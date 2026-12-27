@@ -46,13 +46,23 @@ jobs:
       # Without the integration tests: they change the machine-wide audit
       # policy, so they run alone, one by one, in the next step.
       - name: Test
-        run: cargo test --lib --bins
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: cargo test --lib --bins -- --skip temporary_account_cannot_read_private_profile
 
       - name: Test audit policy restoration
         run: cargo test --test winaudit -- --test-threads=1 --nocapture
 
       - name: Test live monitoring
         run: cargo test --test windows_live -- --test-threads=1 --nocapture
+
+      - name: Verify isolation with a temporary local account
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          cargo test --lib temporary_account_cannot_read_private_profile -- --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --test safe_open -- --test-threads=1 --nocapture
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -75,6 +85,14 @@ jobs:
           }
           Get-ChildItem -Recurse $out | Select-Object FullName, Length
 
+      - name: Sign executables on release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          SHIELD_SIGN_PFX: ${{ secrets.SHIELD_SIGN_PFX }}
+          SHIELD_SIGN_PASSWORD: ${{ secrets.SHIELD_SIGN_PASSWORD }}
+        run: ./windows/sign.ps1 -Files @('dist/shield667/shield667.exe','dist/shield667/667 Shield.exe')
+
       - uses: actions/upload-artifact@v7
         with:
           name: shield667-windows-x86_64
@@ -87,6 +105,14 @@ jobs:
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc windows/setup.iss
+
+      - name: Sign installer on release tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          SHIELD_SIGN_PFX: ${{ secrets.SHIELD_SIGN_PFX }}
+          SHIELD_SIGN_PASSWORD: ${{ secrets.SHIELD_SIGN_PASSWORD }}
+        run: ./windows/sign.ps1 -Files @('dist/667-Shield-Setup.exe')
 
       - name: Verify setup, task registration and uninstall
         shell: pwsh
@@ -114,6 +140,10 @@ jobs:
           name: shield667-windows-x86_64
           path: shield667
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: shield667-installer
+          path: installer
       - name: Zip and upload
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,7 +153,7 @@ jobs:
           zip_name="shield667-${TAG}-windows-x86_64.zip"
           zip -r "$zip_name" shield667
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$zip_name" --clobber
+            gh release upload "$TAG" "$zip_name" installer/667-Shield-Setup.exe --clobber
           else
-            gh release create "$TAG" "$zip_name" --title "667 Shield $TAG" --generate-notes --verify-tag
+            gh release create "$TAG" "$zip_name" installer/667-Shield-Setup.exe --title "667 Shield $TAG" --generate-notes --verify-tag
           fi

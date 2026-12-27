@@ -2,6 +2,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>667 Shield</string>
 <key>CFBundleName</key><string>667 Shield</string>
+<key>CFBundleIconFile</key><string>Shield.icns</string>
 <key>CFBundleIdentifier</key><string>dev.revo667.shield</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>

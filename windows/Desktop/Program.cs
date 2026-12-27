@@ -24,12 +24,13 @@ sealed class PanelWindow : Form
     readonly WebView2 browser = new() { Dock = DockStyle.Fill };
     readonly NotifyIcon tray = new() { Icon = SystemIcons.Shield, Text = "667 Shield" };
     readonly ContextMenuStrip menu = new();
+    readonly FileTools tools = new();
     bool exiting;
 
     public PanelWindow()
     {
         Text = "667 Shield";
-        Icon = SystemIcons.Shield;
+        Icon = tray.Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Shield;
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(820, 560);
         ClientSize = new Size(1080, 720);
@@ -47,10 +48,10 @@ sealed class PanelWindow : Form
                 Hide();
             }
         };
-        FormClosed += (_, _) => { tray.Dispose(); menu.Dispose(); };
+        FormClosed += (_, _) => { tools.Dispose(); tray.Dispose(); menu.Dispose(); };
         Shown += async (_, _) =>
         {
-            try { await OpenPanel(); }
+            try { await OpenPanel(); _ = CheckUpdates(); }
             catch (Exception ex) when (!exiting)
             {
                 MessageBox.Show(this, ex is WebView2RuntimeNotFoundException
@@ -60,6 +61,19 @@ sealed class PanelWindow : Form
             }
             catch (Exception) when (exiting) { }
         };
+    }
+
+    async Task CheckUpdates()
+    {
+        while (!exiting && !IsDisposed)
+        {
+            try
+            {
+                if (await Updates.Check() != null) { ExitPanel(); return; }
+            }
+            catch (Exception ex) { Debug.WriteLine(ex.Message); }
+            await Task.Delay(TimeSpan.FromDays(1));
+        }
     }
 
     void RestorePanel()
@@ -141,11 +155,18 @@ sealed class PanelWindow : Form
         bool approving = false;
         core.WebMessageReceived += async (_, e) =>
         {
-            if (approving || exiting || e.Source != url.AbsoluteUri || core.Source != url.AbsoluteUri) return;
+            if (exiting || e.Source != url.AbsoluteUri || core.Source != url.AbsoluteUri) return;
             string message;
             try { message = e.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }
-            if (message == null || !Regex.IsMatch(message, @"\Aapprove:[0-9a-f]{64}\z")) return;
+            if (message != null && message.StartsWith("tools:",StringComparison.Ordinal))
+            {
+                var response = await tools.Request(message[6..]);
+                if (!exiting && !IsDisposed && core.Source == url.AbsoluteUri)
+                    core.PostWebMessageAsString("tools:" + response);
+                return;
+            }
+            if (approving || message == null || !Regex.IsMatch(message, @"\Aapprove:[0-9a-f]{64}\z")) return;
             string digest = message["approve:".Length..];
             bool approved = false;
             approving = true;

@@ -30,6 +30,9 @@ pub mod deception;
 pub mod dpi;
 #[cfg(target_os = "macos")]
 pub mod eslog;
+pub mod files;
+pub mod monitor;
+pub mod safe_open;
 pub mod hosts;
 pub mod incident;
 pub mod shell_integration;

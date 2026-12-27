@@ -8,6 +8,7 @@ final class Shield: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationD
         styleMask: [.titled,.closable,.miniaturizable,.resizable], backing:.buffered, defer:false)
     private var initial = true
     private let view = WKWebView()
+    private let worker = FileWorker()
     static func main() {
         let app = NSApplication.shared
         let delegate = Shield()
@@ -31,6 +32,7 @@ final class Shield: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationD
         window.appearance = NSAppearance(named:.darkAqua)
         window.minSize = NSSize(width:840,height:580)
         window.isReleasedWhenClosed = false
+        view.configuration.userContentController.addScriptMessageHandler(self, contentWorld:.page, name:"tools")
         view.uiDelegate = self
         view.navigationDelegate = self
         view.underPageBackgroundColor = .black
@@ -65,24 +67,37 @@ final class Shield: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationD
                 try? await Task.sleep(nanoseconds:2_000_000_000)
                 let state = try? await view.evaluateJavaScript("document.querySelector('#heroState').textContent")
                 print(state ?? "Missing dashboard")
-                let ok = try? await view.evaluateJavaScript("""
-                  !!STATE && document.querySelectorAll('.module').length===3 &&
-                  document.body.scrollWidth <= innerWidth &&
-                  !document.querySelector('#crest,#waves,#ramFoot,#platFoot') &&
-                  document.querySelectorAll('#inventory button span').length === Math.min(3, STATE.browsers.length) &&
-                  [...document.querySelectorAll('body *')].every(node => {
-                    const css = getComputedStyle(node);
-                    return [css.color,css.backgroundColor,css.borderTopColor].every(value => {
-                      if (value.startsWith('oklab(')) {
-                        const [l,a,b] = value.slice(6,-1).split(' ').map(Number);
-                        return a===0 && b===0;
-                      }
-                      const channels = value.match(/[0-9]+/g);
-                      return !channels || (channels[0]===channels[1] && channels[1]===channels[2]);
+                let check = try? await view.evaluateJavaScript("""
+                  (() => {
+                    const mono = [...document.querySelectorAll('body *')].every(node => {
+                      const css = getComputedStyle(node);
+                      return [css.color,css.backgroundColor,css.borderTopColor].every(value => {
+                        if (value.startsWith('oklab(')) {
+                          const [l,a,b] = value.slice(6,-1).split(' ').map(Number);
+                          return a===0 && b===0;
+                        }
+                        const channels = value.match(/[0-9]+/g);
+                        return !channels || (channels[0]===channels[1] && channels[1]===channels[2]);
+                      });
                     });
-                  })
-                """)
-                exit(ok as? Bool == true ? 0 : 1)
+                    return JSON.stringify({
+                      files: !!STATE?.files,
+                      monitor: STATE?.monitor?.sections?.length === 4,
+                      modules: document.querySelectorAll('.module').length === 3,
+                      width: document.body.scrollWidth <= innerWidth,
+                      clean: !document.querySelector('#crest,#waves,#ramFoot,#platFoot'),
+                      inv: document.querySelectorAll('#inventory button span').length === Math.min(3, STATE?.browsers?.length ?? -1),
+                      mono
+                    });
+                  })()
+                """) as? String
+                if let check, let data = check.data(using:.utf8),
+                   let map = try? JSONSerialization.jsonObject(with:data) as? [String:Bool],
+                   map.values.allSatisfy({ $0 }) {
+                    exit(0)
+                }
+                print("Smoke check failed:", check ?? "nil")
+                exit(1)
                 #else
                 return
                 #endif
@@ -120,5 +135,49 @@ final class Shield: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationD
         alert.messageText = message
         alert.runModal()
         completionHandler()
+    }
+}
+
+// Older installed residents do not expose the new file APIs. In that case
+// run the bundled scanner as this user, with no second HTTP listener.
+private actor FileWorker {
+    private var child: Process?
+    private let input = Pipe()
+    private let output = Pipe()
+    func request(_ body: String) throws -> String {
+        if child == nil {
+            guard let exe = Bundle.main.url(forResource:"shield667",withExtension:nil) else { return "{}" }
+            let p = Process()
+            p.executableURL = exe
+            p.arguments = ["desktop-tools"]
+            p.standardInput = input
+            p.standardOutput = output
+            try p.run()
+            child = p
+        }
+        guard child?.isRunning == true else { return "{}" }
+        try input.fileHandleForWriting.write(contentsOf:Data((body+"\n").utf8))
+        var bytes = Data()
+        while bytes.last != 10 {
+            let part = output.fileHandleForReading.availableData
+            if part.isEmpty { return "{}" }
+            bytes.append(part)
+        }
+        return String(decoding:bytes,as:UTF8.self)
+    }
+}
+
+extension Shield: WKScriptMessageHandlerWithReply {
+    func userContentController(_ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.frameInfo.isMainFrame, let body = message.body as? String,
+              body.utf8.count <= 256, !body.contains("\n"), !body.contains("\r") else {
+            replyHandler(nil,"Geçersiz istek")
+            return
+        }
+        Task {
+            do { replyHandler(try await worker.request(body),nil) }
+            catch { replyHandler(nil,"Tarayıcı başlatılamadı.") }
+        }
     }
 }
