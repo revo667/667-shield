@@ -280,8 +280,19 @@ pub enum Contained {
     Frozen(Vec<u32>),
     /// The reader had already exited. What it read may be gone with it.
     AlreadyGone,
-    /// The reader could not be frozen and may still be running.
-    Failed(String),
+    /// The reader could not be frozen and may still be running. `frozen` holds
+    /// the descendants that were frozen all the same, never the reader.
+    Failed { reason: String, frozen: Vec<u32> },
+}
+
+impl Contained {
+    /// Every process this left frozen, and so has to be resumed or ended.
+    pub fn frozen_pids(&self) -> &[u32] {
+        match self {
+            Contained::Frozen(pids) | Contained::Failed { frozen: pids, .. } => pids,
+            Contained::AlreadyGone => &[],
+        }
+    }
 }
 
 /// How often the process list is read again, looking for children that were
@@ -295,27 +306,53 @@ const TREE_PASSES: usize = 3;
 ///
 /// `protected` says which descendants (pid, name, exe) must not be frozen;
 /// such a process is skipped with everything below it. It is not asked about
-/// `pid` itself. If the reader cannot be frozen, its descendants are left alone.
+/// `pid` itself. If the reader cannot be frozen, its descendants still are.
 ///
-/// Windows counts suspensions: do not call this again for a process that is
-/// already frozen, or a single resume will no longer wake it.
+/// Windows counts suspensions: a process frozen twice is not woken by a single
+/// resume. So do not call this for a `pid` that is already frozen, and let
+/// `protected` return true for descendants that are.
 pub fn contain_tree(
     pid: u32,
     exe: Option<&str>,
     protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
     log: &EventLog,
 ) -> Contained {
+    contain_tree_with(pid, exe, protected, &mut |pid| suspend_process(pid, log), log)
+}
+
+/// [`contain_tree`] with the freezing itself passed in, so that tests can make
+/// it fail.
+fn contain_tree_with(
+    pid: u32,
+    exe: Option<&str>,
+    protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
+    suspend: &mut dyn FnMut(u32) -> Result<()>,
+    log: &EventLog,
+) -> Contained {
     if freeze_forbidden(pid) {
-        let why = format!("refusing to freeze pid {pid} (system process or the shield itself)");
-        log.warn("response", format!("could not contain: {why}"));
-        return Contained::Failed(why);
+        let reason = format!("refusing to freeze pid {pid} (system process or the shield itself)");
+        log.warn("response", format!("could not contain: {reason}"));
+        return Contained::Failed { reason, frozen: Vec::new() };
     }
-    let outcome = match freeze_reader(pid, exe, log) {
-        Contained::Frozen(mut frozen) => {
-            freeze_descendants(pid, &mut frozen, protected, log);
-            Contained::Frozen(frozen)
-        }
-        other => other,
+    // Windows hands pids out again quickly. (On Unix a process can change its
+    // own exe with exec, so a new name there does not mean a new process.)
+    let reader = find_process(pid)
+        .filter(|now| !cfg!(windows) || same_file_name(exe, now.exe.as_deref()));
+    let outcome = match reader {
+        None => Contained::AlreadyGone,
+        Some(reader) => match suspend(pid) {
+            Err(_) if find_process(pid).is_none() => Contained::AlreadyGone,
+            result => {
+                let mut below = freeze_descendants(pid, &reader, protected, suspend, log);
+                match result {
+                    Ok(()) => {
+                        below.insert(0, pid);
+                        Contained::Frozen(below)
+                    }
+                    Err(e) => Contained::Failed { reason: e.to_string(), frozen: below },
+                }
+            }
+        },
     };
     match &outcome {
         Contained::Frozen(all) => log.action(
@@ -325,7 +362,10 @@ pub fn contain_tree(
         Contained::AlreadyGone => {
             log.warn("response", format!("pid {pid} had exited before it could be frozen"))
         }
-        Contained::Failed(why) => log.warn("response", format!("could not contain pid {pid}: {why}")),
+        Contained::Failed { reason, frozen } => log.warn(
+            "response",
+            format!("could not contain pid {pid}: {reason} (froze {} process(es) it started)", frozen.len()),
+        ),
     }
     // Last, because netsh is slow. Also useful when the reader is gone: it
     // stops a second run of the program from going online.
@@ -339,34 +379,26 @@ pub fn contain_tree(
     outcome
 }
 
-fn freeze_reader(pid: u32, exe: Option<&str>, log: &EventLog) -> Contained {
-    let Some(now) = find_process(pid) else {
-        return Contained::AlreadyGone;
-    };
-    // Windows hands pids out again quickly. (On Unix a process can change its
-    // own exe with exec, so a new name there does not mean a new process.)
-    if cfg!(windows) && !same_file_name(exe, now.exe.as_deref()) {
-        return Contained::AlreadyGone;
-    }
-    match suspend_process(pid, log) {
-        Ok(()) => Contained::Frozen(vec![pid]),
-        Err(_) if find_process(pid).is_none() => Contained::AlreadyGone,
-        Err(e) => Contained::Failed(e.to_string()),
-    }
-}
-
-/// Freeze what the already frozen `root` started, adding each pid to `frozen`.
+/// Freeze what `root` started and return those pids. `root` itself may still be
+/// running if it could not be frozen.
 fn freeze_descendants(
     root: u32,
-    frozen: &mut Vec<u32>,
+    root_stamp: &ProcessStamp,
     protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
+    suspend: &mut dyn FnMut(u32) -> Result<()>,
     log: &EventLog,
-) {
+) -> Vec<u32> {
+    let mut frozen = Vec::new();
     // Keyed with the start time, so a reused pid is judged again.
     let mut spared: HashSet<(u32, u64)> = HashSet::new();
     let mut failed: HashSet<(u32, u64)> = HashSet::new();
     for _ in 0..TREE_PASSES {
         let rows = process_rows();
+        // A root that still runs can exit, and its pid can then mean another
+        // process with children of its own.
+        if !find_process(root).is_some_and(|now| root_stamp.same_start(&now)) {
+            break;
+        }
         let by_pid: HashMap<u32, &Row> = rows.iter().map(|r| (r.pid, r)).collect();
         let mut stamps: HashMap<u32, ProcessStamp> = HashMap::new();
         let open = unprotected_descendants(root, parent_links(&rows), &mut |pid| {
@@ -401,7 +433,7 @@ fn freeze_descendants(
             if find_process(pid).as_ref() != Some(stamp) {
                 continue;
             }
-            match suspend_process(pid, log) {
+            match suspend(pid) {
                 Ok(()) => frozen.push(pid),
                 Err(e) => {
                     failed.insert(key);
@@ -410,9 +442,10 @@ fn freeze_descendants(
             }
         }
         if !found_new {
-            return;
+            break;
         }
     }
+    frozen
 }
 
 /// One process in a snapshot of the process list.
@@ -496,8 +529,15 @@ pub fn is_shared_runtime(exe: &str) -> bool {
         "java", "javaw", "python", "pythonw", "node", "powershell", "pwsh", "cmd", "wscript",
         "cscript", "mshta", "rundll32", "regsvr32",
     ];
+    // Language runtimes are also installed as python3.exe or python3.12.exe.
+    const VERSIONED: &[&str] = &["java", "javaw", "python", "pythonw", "node", "pwsh"];
     let name = file_name(exe).to_ascii_lowercase();
-    RUNTIMES.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    RUNTIMES.contains(&stem)
+        || VERSIONED.iter().filter_map(|r| stem.strip_prefix(r)).any(|version| {
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
 }
 
 /// Last part of a path in either notation, whatever platform this runs on.
@@ -528,12 +568,15 @@ pub struct ProcessStamp {
 impl ProcessStamp {
     /// Certainly the same process? Unknown details count as "no".
     pub fn same_as(&self, other: &ProcessStamp) -> bool {
+        self.exe.is_some() && self.exe == other.exe && self.same_start(other)
+    }
+
+    /// Like [`Self::same_as`] for a process that may have changed its exe.
+    fn same_start(&self, other: &ProcessStamp) -> bool {
         // Linux start times are derived from the boot time, which can shift by
         // a second when the clock is corrected.
         let slack = if cfg!(target_os = "linux") { 1 } else { 0 };
-        self.exe.is_some()
-            && self.exe == other.exe
-            && self.started != 0
+        self.started != 0
             && other.started != 0
             && self.started.abs_diff(other.started) <= slack
     }
@@ -899,10 +942,12 @@ mod tests {
 
     #[test]
     fn shared_runtimes_are_recognised_by_file_name() {
-        for exe in [r"C:\x\JAVAW.EXE", "C:/x/python.exe", "/usr/bin/node", "powershell.exe", "rundll32"] {
+        for exe in [r"C:\x\JAVAW.EXE", "C:/x/python.exe", "/usr/bin/node", "powershell.exe", "rundll32",
+            "python3.exe", r"C:\Py\Python3.12.exe", "pythonw3.exe", "python3.12", "node22.exe", "java8.exe"] {
             assert!(is_shared_runtime(exe), "{exe}");
         }
-        for exe in ["CoolGame.exe", r"C:\java\CoolGame.exe", "java.exe.exe", ""] {
+        for exe in ["CoolGame.exe", r"C:\java\CoolGame.exe", "java.exe.exe", "",
+            "nodepad.exe", "javascript-tool.exe", "python3-helper.exe", "python3.12.game.exe", "cmd1.exe", "rundll.exe"] {
             assert!(!is_shared_runtime(exe), "{exe}");
         }
     }
@@ -935,7 +980,7 @@ mod tests {
     fn the_shield_is_never_contained() {
         let log = EventLog::new(false);
         let out = contain_tree(std::process::id(), None, &mut |_, _, _| false, &log);
-        assert!(matches!(out, Contained::Failed(_)), "{out:?}");
+        assert!(matches!(out, Contained::Failed { .. }), "{out:?}");
     }
 
     /// A process this test started, with one child of its own. Always resumed
@@ -1013,6 +1058,26 @@ mod tests {
             tree.frozen = f.clone();
         }
         assert_eq!(out, Contained::Frozen(vec![pid]));
+    }
+
+    #[test]
+    fn children_are_frozen_even_if_the_reader_cannot_be() {
+        let log = EventLog::new(false);
+        let mut tree = Tree::start();
+        let pid = tree.root.id();
+        let mut refuse_reader = |p: u32| if p == pid { Err(anyhow!("access denied")) } else { suspend_process(p, &log) };
+        let out = contain_tree_with(pid, None, &mut |_, _, _| false, &mut refuse_reader, &log);
+        tree.frozen = out.frozen_pids().to_vec();
+        let Contained::Failed { reason, frozen } = &out else { panic!("{out:?}") };
+        assert!(reason.contains("access denied"));
+        assert!(!frozen.contains(&pid));
+        assert!(!tree.below.is_empty() && tree.below.iter().all(|p| frozen.contains(p)), "{frozen:?}");
+        assert!(!log.snapshot().iter().any(|e| e.message.contains("contained pid")), "the reader still runs");
+
+        // Protection holds here too.
+        let mut never = |_: u32| Err(anyhow!("access denied"));
+        let out = contain_tree_with(pid, None, &mut |_, _, _| true, &mut never, &log);
+        assert!(out.frozen_pids().is_empty());
     }
 
     #[test]

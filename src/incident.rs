@@ -22,7 +22,7 @@ impl Contained {
         let what = match self {
             Contained::Frozen(_) => "Program donduruldu.",
             Contained::AlreadyGone => "Program dondurulamadan kapandı.",
-            Contained::Failed(_) => {
+            Contained::Failed { .. } => {
                 "Program durdurulamadı, hâlâ çalışıyor olabilir. İnternet bağlantını kes."
             }
         };
@@ -51,6 +51,46 @@ pub struct Incident {
     stamps: Vec<(u32, ProcessStamp)>,
 }
 
+impl Incident {
+    /// The processes frozen for this incident that still exist.
+    fn still_frozen(&self) -> Vec<u32> {
+        let frozen = self.outcome.frozen_pids();
+        self.stamps
+            .iter()
+            .filter(|(pid, stamp)| {
+                frozen.contains(pid) && platform::find_process(*pid).is_some_and(|now| stamp.same_as(&now))
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+}
+
+/// Take over a newer outcome for the same reader without forgetting a process
+/// that an earlier one left frozen.
+fn merge_outcome(old: &mut Contained, new: Contained) {
+    let mut all = old.frozen_pids().to_vec();
+    if let Contained::Frozen(pids) = &new {
+        // Keeps the reader first when only its descendants were frozen so far.
+        if !matches!(old, Contained::Frozen(_)) {
+            all.retain(|p| !pids.contains(p));
+            all.splice(0..0, pids.iter().copied());
+        }
+    }
+    for p in new.frozen_pids() {
+        if !all.contains(p) {
+            all.push(*p);
+        }
+    }
+    *old = match (&*old, new) {
+        (Contained::Frozen(_), _) | (_, Contained::Frozen(_)) => Contained::Frozen(all),
+        (_, Contained::Failed { reason, .. }) => Contained::Failed { reason, frozen: all },
+        (Contained::Failed { reason, .. }, Contained::AlreadyGone) if !all.is_empty() => {
+            Contained::Failed { reason: reason.clone(), frozen: all }
+        }
+        (_, Contained::AlreadyGone) => Contained::AlreadyGone,
+    };
+}
+
 #[derive(Default)]
 struct Store {
     last_id: u64,
@@ -75,22 +115,22 @@ impl Incidents {
 
     /// Record that `pid` read `file`, right after containing it. Joins the open
     /// incident of the same pid and exe if there is one. Returns the id.
-    pub fn add(&self, pid: u32, exe: &str, file: &str, outcome: Contained) -> u64 {
+    pub fn add(&self, pid: u32, exe: &str, file: &str, outcome: Contained, log: &EventLog) -> u64 {
         // Looked up before taking the lock. Frozen processes cannot exit by
         // themselves, so their pids still mean what they did when frozen.
-        let stamps: Vec<(u32, ProcessStamp)> = match &outcome {
-            Contained::Frozen(pids) => {
-                pids.iter().filter_map(|&p| Some((p, platform::find_process(p)?))).collect()
+        let mut stamps: Vec<(u32, ProcessStamp)> = outcome
+            .frozen_pids()
+            .iter()
+            .filter_map(|&p| Some((p, platform::find_process(p)?)))
+            .collect();
+        // A reader that is not frozen may have been replaced since.
+        if matches!(outcome, Contained::Failed { .. }) {
+            let reader = platform::find_process(pid)
+                .filter(|now| now.exe.is_some() && platform::same_file_name(Some(exe), now.exe.as_deref()));
+            if let Some(now) = reader {
+                stamps.insert(0, (pid, now));
             }
-            // Whatever has the pid now is not the reader.
-            Contained::AlreadyGone => Vec::new(),
-            // Not frozen, so it may have been replaced since.
-            Contained::Failed(_) => platform::find_process(pid)
-                .filter(|now| now.exe.is_some() && platform::same_file_name(Some(exe), now.exe.as_deref()))
-                .map(|now| (pid, now))
-                .into_iter()
-                .collect(),
-        };
+        }
 
         let mut store = self.lock();
         if let Some(known) = store.items.iter_mut().find(|i| i.open && i.pid == pid && i.exe == exe) {
@@ -103,18 +143,7 @@ impl Incidents {
                     None => known.stamps.push((p, stamp)),
                 }
             }
-            match (&mut known.outcome, outcome) {
-                (Contained::Frozen(all), Contained::Frozen(more)) => {
-                    for p in more {
-                        if !all.contains(&p) {
-                            all.push(p);
-                        }
-                    }
-                }
-                // Those processes are still frozen; keep saying so.
-                (Contained::Frozen(_), _) => {}
-                (old, new) => *old = new,
-            }
+            merge_outcome(&mut known.outcome, outcome);
             return known.id;
         }
 
@@ -130,8 +159,20 @@ impl Incidents {
             open: true,
             stamps,
         });
-        while store.items.len() > MAX_INCIDENTS {
-            store.items.pop_front();
+        let mut dropped = None;
+        if store.items.len() > MAX_INCIDENTS {
+            // The new one is open and last, so it is never the one to go.
+            let at = store.items.iter().position(|i| !i.open).unwrap_or(0);
+            dropped = store.items.remove(at).filter(|i| i.open);
+        }
+        drop(store);
+        if let Some(old) = dropped {
+            let left = old.still_frozen();
+            let pids = if left.is_empty() { "none".to_string() } else { format!("{left:?}") };
+            log.warn(
+                "response",
+                format!("too many open incidents — dropped #{} ({}); pids that stay frozen: {pids}", old.id, old.exe),
+            );
         }
         id
     }
@@ -148,7 +189,7 @@ impl Incidents {
             .lock()
             .items
             .iter()
-            .filter(|i| i.open && matches!(&i.outcome, Contained::Frozen(p) if p.contains(&pid)))
+            .filter(|i| i.open && i.outcome.frozen_pids().contains(&pid))
             .flat_map(|i| i.stamps.iter().filter(|(p, _)| *p == pid).map(|(_, s)| s.clone()))
             .collect();
         !known.is_empty()
@@ -161,9 +202,11 @@ impl Incidents {
     /// open; the error text is for the user.
     pub fn terminate(&self, id: u64, log: &EventLog) -> Result<Vec<u32>> {
         let Incident { pid: reader, outcome, stamps, .. } = self.open_incident(id)?;
-        if stamps.is_empty() && matches!(outcome, Contained::Failed(_)) && platform::find_process(reader).is_some() {
-            return Err(anyhow!("Programın kimliği doğrulanamadı, sonlandırılmadı."));
-        }
+        // Alive but never identified: what else was frozen can be ended, but
+        // the incident is not over.
+        let unverified = matches!(outcome, Contained::Failed { .. })
+            && !stamps.iter().any(|(p, _)| *p == reader)
+            && platform::find_process(reader).is_some();
         let (mut killed, mut different, mut failed) = (Vec::new(), 0, 0);
         for (pid, stamp) in &stamps {
             match platform::kill_if_same(*pid, stamp, log) {
@@ -182,6 +225,9 @@ impl Incidents {
         if failed > 0 {
             return Err(anyhow!("{failed} işlem sonlandırılamadı. Yönetici olarak yeniden dene."));
         }
+        if unverified {
+            return Err(anyhow!("Programın kimliği doğrulanamadı, sonlandırılmadı."));
+        }
         if killed.is_empty() && different > 0 {
             return Err(anyhow!("Bu işlem numarası artık başka bir programa ait, sonlandırılmadı."));
         }
@@ -193,19 +239,9 @@ impl Incidents {
     /// pids the caller must resume (the caller also lifts the network block of
     /// [`Incident::exe`]). Nothing is remembered for the next run.
     pub fn trust(&self, id: u64) -> Result<Vec<u32>> {
-        let Incident { outcome, stamps, .. } = self.open_incident(id)?;
-        let frozen = match outcome {
-            Contained::Frozen(pids) => pids,
-            _ => Vec::new(),
-        };
+        let incident = self.open_incident(id)?;
         self.close(id);
-        Ok(stamps
-            .into_iter()
-            .filter(|(pid, stamp)| {
-                frozen.contains(pid) && platform::find_process(*pid).is_some_and(|now| stamp.same_as(&now))
-            })
-            .map(|(pid, _)| pid)
-            .collect())
+        Ok(incident.still_frozen())
     }
 
     fn open_incident(&self, id: u64) -> Result<Incident> {
@@ -232,6 +268,10 @@ mod tests {
     const GAME: &str = r"C:\Games\CoolGame.exe";
     /// Above every real pid, so nothing on this machine matches it.
     const NO_PID: u32 = 0x7fff_fff0;
+
+    fn failed(frozen: &[u32]) -> Contained {
+        Contained::Failed { reason: "x".into(), frozen: frozen.to_vec() }
+    }
 
     /// A harmless child of this test, killed when dropped.
     struct Sleeper(Child);
@@ -271,10 +311,11 @@ mod tests {
 
     #[test]
     fn files_read_by_one_process_share_an_incident() {
+        let log = EventLog::new(false);
         let all = Incidents::new();
-        let a = all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone);
-        let b = all.add(NO_PID, GAME, "Login Data", Contained::AlreadyGone);
-        all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone);
+        let a = all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone, &log);
+        let b = all.add(NO_PID, GAME, "Login Data", Contained::AlreadyGone, &log);
+        all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone, &log);
         assert_eq!(a, b);
         let list = all.list();
         assert_eq!(list.len(), 1);
@@ -282,28 +323,29 @@ mod tests {
         assert!(list[0].open);
 
         // Another exe under the same pid, or a closed incident, starts anew.
-        assert_ne!(all.add(NO_PID, "other.exe", "Cookies", Contained::AlreadyGone), a);
+        assert_ne!(all.add(NO_PID, "other.exe", "Cookies", Contained::AlreadyGone, &log), a);
         all.trust(a).unwrap();
-        assert_ne!(all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone), a);
+        assert_ne!(all.add(NO_PID, GAME, "Cookies", Contained::AlreadyGone, &log), a);
     }
 
     #[test]
     fn a_later_outcome_never_hides_frozen_processes() {
+        let log = EventLog::new(false);
         let all = Incidents::new();
-        let id = all.add(NO_PID, GAME, "a", Contained::Failed("x".into()));
+        let id = all.add(NO_PID, GAME, "a", failed(&[]), &log);
         for (outcome, expected) in [
             (Contained::Frozen(vec![NO_PID]), Contained::Frozen(vec![NO_PID])),
             (Contained::AlreadyGone, Contained::Frozen(vec![NO_PID])),
             (Contained::Frozen(vec![NO_PID, NO_PID + 1]), Contained::Frozen(vec![NO_PID, NO_PID + 1])),
         ] {
-            assert_eq!(all.add(NO_PID, GAME, "a", outcome), id);
+            assert_eq!(all.add(NO_PID, GAME, "a", outcome, &log), id);
             assert_eq!(all.list()[0].outcome, expected);
         }
     }
 
     #[test]
     fn user_text_never_promises_the_cookies_are_safe() {
-        for outcome in [Contained::Frozen(vec![1]), Contained::AlreadyGone, Contained::Failed("x".into())] {
+        for outcome in [Contained::Frozen(vec![1]), Contained::AlreadyGone, failed(&[])] {
             let text = outcome.user_text();
             assert!(text.contains("Çerezlerin okunmuş olabilir"), "{text}");
             assert!(text.contains("oturum") && text.contains("şifre"), "{text}");
@@ -312,9 +354,10 @@ mod tests {
 
     #[test]
     fn keeps_only_the_newest() {
+        let log = EventLog::new(false);
         let all = Incidents::new();
         for i in 0..MAX_INCIDENTS as u32 + 5 {
-            all.add(NO_PID + i % 8, &format!("{i}.exe"), "Cookies", Contained::AlreadyGone);
+            all.add(NO_PID + i % 8, &format!("{i}.exe"), "Cookies", Contained::AlreadyGone, &log);
         }
         let list = all.list();
         assert_eq!(list.len(), MAX_INCIDENTS);
@@ -329,7 +372,7 @@ mod tests {
         let pid = child.0.id();
         let exe = platform::find_process(pid).unwrap().exe.unwrap();
         let all = Incidents::new();
-        let id = all.add(pid, &exe, "Cookies", Contained::Frozen(vec![pid]));
+        let id = all.add(pid, &exe, "Cookies", Contained::Frozen(vec![pid]), &log);
         assert!(all.is_frozen(pid));
         assert_eq!(all.terminate(id, &log).unwrap(), [pid]);
         child.0.wait().unwrap();
@@ -345,7 +388,7 @@ mod tests {
         let mut child = Sleeper::start();
         let pid = child.0.id();
         let all = Incidents::new();
-        let id = all.add(pid, GAME, "Cookies", Contained::Frozen(vec![pid]));
+        let id = all.add(pid, GAME, "Cookies", Contained::Frozen(vec![pid]), &log);
         // As if the pid had been handed to a new program since.
         all.lock().items[0].stamps[0].1.exe = Some(GAME.into());
         assert!(all.terminate(id, &log).is_err());
@@ -360,7 +403,7 @@ mod tests {
         let log = EventLog::new(false);
         let mut child = Sleeper::start();
         let all = Incidents::new();
-        let id = all.add(child.0.id(), GAME, "Cookies", Contained::AlreadyGone);
+        let id = all.add(child.0.id(), GAME, "Cookies", Contained::AlreadyGone, &log);
         assert!(all.terminate(id, &log).unwrap().is_empty());
         assert!(child.running());
         assert!(!all.list()[0].open);
@@ -372,7 +415,7 @@ mod tests {
         let log = EventLog::new(false);
         let mut child = Sleeper::start();
         let all = Incidents::new();
-        let id = all.add(child.0.id(), GAME, "Cookies", Contained::Failed("x".into()));
+        let id = all.add(child.0.id(), GAME, "Cookies", failed(&[]), &log);
         assert!(all.terminate(id, &log).is_err());
         assert!(child.running());
         assert!(all.list()[0].open);
@@ -380,12 +423,88 @@ mod tests {
 
     #[test]
     fn trust_closes_and_returns_what_to_resume() {
+        let log = EventLog::new(false);
         let child = Sleeper::start();
         let pid = child.0.id();
         let all = Incidents::new();
-        let id = all.add(pid, GAME, "Cookies", Contained::Frozen(vec![pid]));
+        let id = all.add(pid, GAME, "Cookies", Contained::Frozen(vec![pid]), &log);
         assert_eq!(all.trust(id).unwrap(), [pid]);
         assert!(!all.list()[0].open);
         assert!(all.trust(id).is_err());
+    }
+
+    #[test]
+    fn frozen_children_of_a_failed_reader_can_be_resumed_or_ended() {
+        let log = EventLog::new(false);
+        let mut reader = Sleeper::start();
+        let mut child = Sleeper::start();
+        let (r, c) = (reader.0.id(), child.0.id());
+        let exe = platform::find_process(r).unwrap().exe.unwrap();
+        let all = Incidents::new();
+
+        let id = all.add(r, &exe, "Cookies", failed(&[c]), &log);
+        assert!(all.is_frozen(c) && !all.is_frozen(r));
+        assert_eq!(all.trust(id).unwrap(), [c], "the reader was never frozen");
+
+        // Reader identity unknown: end the children, but do not call it done.
+        let id = all.add(r, GAME, "Cookies", failed(&[c]), &log);
+        assert!(all.terminate(id, &log).is_err());
+        child.0.wait().unwrap();
+        assert!(reader.running());
+        assert!(all.list()[0].open);
+
+        let mut child = Sleeper::start();
+        let c = child.0.id();
+        let id = all.add(r, &exe, "Cookies", failed(&[c]), &log);
+        assert_eq!(all.terminate(id, &log).unwrap(), [r, c]);
+        reader.0.wait().unwrap();
+        child.0.wait().unwrap();
+    }
+
+    #[test]
+    fn outcomes_merge_without_losing_frozen_children() {
+        let log = EventLog::new(false);
+        let all = Incidents::new();
+        let (r, c, d) = (NO_PID, NO_PID + 1, NO_PID + 2);
+        for (outcome, expected) in [
+            (failed(&[c]), failed(&[c])),
+            (failed(&[d]), failed(&[c, d])),
+            (Contained::AlreadyGone, failed(&[c, d])),
+            (Contained::Frozen(vec![r]), Contained::Frozen(vec![r, c, d])),
+            (failed(&[]), Contained::Frozen(vec![r, c, d])),
+        ] {
+            all.add(r, GAME, "a", outcome, &log);
+            assert_eq!(all.list()[0].outcome, expected);
+        }
+    }
+
+    #[test]
+    fn a_full_store_drops_closed_incidents_first() {
+        let log = EventLog::new(false);
+        let child = Sleeper::start();
+        let pid = child.0.id();
+        let all = Incidents::new();
+        let first = all.add(pid, GAME, "Cookies", Contained::Frozen(vec![pid]), &log);
+        let mut ids = Vec::new();
+        for i in 1..MAX_INCIDENTS {
+            ids.push(all.add(NO_PID, &format!("{i}.exe"), "Cookies", Contained::AlreadyGone, &log));
+        }
+        all.trust(ids[50]).unwrap();
+        all.trust(ids[20]).unwrap();
+        let has = |id: u64| all.list().iter().any(|i| i.id == id);
+
+        all.add(NO_PID, "a.exe", "Cookies", Contained::AlreadyGone, &log);
+        assert!(!has(ids[20]) && has(ids[50]) && has(first), "oldest closed one goes first");
+        all.add(NO_PID, "b.exe", "Cookies", Contained::AlreadyGone, &log);
+        assert!(!has(ids[50]) && has(first));
+        assert!(log.is_empty(), "dropping closed incidents is routine");
+
+        all.add(NO_PID, "c.exe", "Cookies", Contained::AlreadyGone, &log);
+        assert!(!has(first), "all open: the oldest goes");
+        assert_eq!(all.list().len(), MAX_INCIDENTS);
+        let events = log.snapshot();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].severity, crate::Severity::Warn);
+        assert!(events[0].message.contains(&pid.to_string()), "{}", events[0].message);
     }
 }
