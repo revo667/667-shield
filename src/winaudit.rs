@@ -711,10 +711,24 @@ mod native {
 
     fn restore_policy(rights: &Rights, recorded: u32) -> Result<()> {
         let policy = query_policy(rights)?;
-        match policy_off(recorded, policy.AuditingInformation & POLICY_MASK) {
-            Some(setting) => set_policy(rights, policy, setting),
-            None => Ok(()),
+        let Some(expected) = policy_off(recorded, policy.AuditingInformation & POLICY_MASK) else {
+            return Ok(());
+        };
+        // Setting FAILURE alone can leave SUCCESS enabled. Clear only the
+        // success bit without temporarily disabling existing failure auditing.
+        use windows_sys::Win32::UI::Shell::FOLDERID_System;
+        let system = crate::browser_shield::known_folder(&FOLDERID_System);
+        if !Path::new(&system).is_absolute() {
+            bail!("Windows sistem klasörü bulunamadı");
         }
+        let status = std::process::Command::new(Path::new(&system).join("auditpol.exe"))
+            .args(["/set", "/subcategory:{0CCE921D-69AE-11D9-BED3-505054503030}", "/success:disable"])
+            .output()
+            .context("auditpol çalıştırılamadı")?.status;
+        if !status.success() || query_policy(rights)?.AuditingInformation & POLICY_MASK != expected & POLICY_MASK {
+            bail!("Windows dosya denetimi geri yüklenemedi");
+        }
+        Ok(())
     }
 
     fn restore_folder(rights: &Rights, saved: &FolderBackup) -> io::Result<()> {

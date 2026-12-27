@@ -192,7 +192,7 @@ impl WinDirs {
 
 /// Ask Windows where one of its folders is. Empty if it cannot say.
 #[cfg(windows)]
-fn known_folder(id: &windows_sys::core::GUID) -> String {
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> String {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     let mut wide = std::ptr::null_mut();

@@ -34,7 +34,7 @@ struct Guard {
 }
 impl Guard {
     fn running(&self) -> bool {
-        self.stop.is_some()
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
     fn start<F: FnOnce(Arc<AtomicBool>) + Send + 'static>(&mut self, body: F) {
         if self.running() {
@@ -592,11 +592,12 @@ pub fn serve(opts: ServeOptions) -> anyhow::Result<()> {
                 let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 match name {
                     "shield" => {
-                        if let Some(a) = b.get("set_armed").and_then(|v| v.as_bool()) {
-                            app.shield_armed = a;
-                        }
-                        if let Some(a) = b.get("armed").and_then(|v| v.as_bool()) {
-                            app.shield_armed = a;
+                        // The worker captures its mode at startup. Never report
+                        // a different setting while that worker is running.
+                        if !app.shield.running() {
+                            if let Some(a) = b.get("armed").or_else(|| b.get("set_armed")).and_then(Value::as_bool) {
+                                app.shield_armed = a;
+                            }
                         }
                         if let Some(on) = b.get("on").and_then(|v| v.as_bool()) {
                             app.set_shield(on);
@@ -764,6 +765,18 @@ fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_worker_is_not_reported_as_running() {
+        let mut guard = Guard::default();
+        guard.start(|_| {});
+        let limit = std::time::Instant::now() + Duration::from_secs(3);
+        while guard.running() && std::time::Instant::now() < limit {
+            std::thread::yield_now();
+        }
+        assert!(!guard.running());
+        guard.stop();
+    }
 
     const T: &str = "secret-token";
     const HOST: Option<&str> = Some("127.0.0.1:6670");

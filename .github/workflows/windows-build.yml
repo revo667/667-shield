@@ -41,8 +41,11 @@ jobs:
       - name: Test
         run: cargo test --lib --bins
 
+      - name: Test audit policy restoration
+        run: cargo test --test winaudit -- --test-threads=1 --nocapture
+
       - name: Test live monitoring
-        run: cargo test --test windows_live --test winaudit -- --test-threads=1 --nocapture
+        run: cargo test --test windows_live -- --test-threads=1 --nocapture
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings

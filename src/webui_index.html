@@ -219,7 +219,7 @@ nav{display:flex; flex-direction:column; gap:2px}
             <input type="checkbox" class="sw" id="shieldSw">
           </div>
           <div class="row">
-            <div class="meta"><div class="t">Koruma modu</div><div class="d">Şüpheli programı dondurmayı dene. Kapalıysa yalnızca uyar.</div></div>
+            <div class="meta"><div class="t">Koruma modu</div><div class="d">Şüpheli programı dondurmayı dene. Kapalıysa yalnızca uyar. Modu izleme başlamadan seç.</div></div>
             <input type="checkbox" class="sw" id="shieldArmed">
           </div>
           <div class="files" id="shieldFiles"></div>
@@ -355,8 +355,25 @@ const TOKEN="__SHIELD_TOKEN__";
 async function api(path,opts){opts=opts||{};opts.headers=Object.assign({"x-shield-token":TOKEN},opts.headers);const r=await fetch(path,opts);return r.ok?r.json():null}
 async function post(path,body){return api(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})})}
 
+let lastRefresh=0, appliedRefresh=0;
 async function refresh(){
-  const s=await api("/api/state"); if(!s)return; STATE=s; render();
+  const seq=++lastRefresh;
+  const s=await api("/api/state",{signal:AbortSignal.timeout(4500),cache:"no-store"}).catch(()=>null);
+  if(seq<appliedRefresh)return;
+  appliedRefresh=seq;
+  if(!s){
+    STATE=null;
+    document.getElementById("incidents").textContent="";
+    document.getElementById("panicBtn").disabled=true;
+    document.getElementById("heroState").textContent="Durum bilinmiyor";
+    document.getElementById("heroDesc").textContent=document.getElementById("shieldMode").textContent="Bekçiye ulaşılamıyor. Bağlantı yeniden deneniyor.";
+    document.getElementById("ringN").textContent="?";
+    document.getElementById("ringArc").style.stroke="var(--warn)";
+    document.getElementById("statline").textContent="";
+    return;
+  }
+  document.getElementById("panicBtn").disabled=false;
+  STATE=s; render();
 }
 function esc(t){return (t+"").replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
 
@@ -403,7 +420,7 @@ function render(){
   const rg=s.guards.shield.root_guard;
   const all=!!rg||s.platform==="windows";
   const live=s.guards.shield.on&&s.live.state==="live";
-  const mode=live?"Canlı koruma":s.guards.shield.on?"Sınırlı koruma":"Browser Shield kapalı";
+  const mode=live?"Canlı koruma":!s.guards.shield.on?"Browser Shield kapalı":s.live.state==="polling"?"Sınırlı koruma":"İzleme doğrulanamadı";
   const detail=live?(s.guards.shield.armed?"Şüpheli erişimde programı dondurmayı dener.":"Yalnızca uyarı modu açık."):
     s.guards.shield.on?(s.live.reason||(rg==="starting"?"Servis başlıyor.":rg?"Tam Disk Erişimi ayarını kontrol et.":"Canlı izleme doğrulanamadı.")):"İzlemeyi Browser Shield bölümünden açabilirsin.";
   document.getElementById("shieldMode").textContent=mode+" · "+detail;
@@ -443,7 +460,7 @@ function render(){
   document.getElementById("shieldSw").checked=s.guards.shield.on;
   document.getElementById("shieldArmed").checked=s.guards.shield.armed;
   document.getElementById("shieldSw").disabled=!!rg;
-  document.getElementById("shieldArmed").disabled=!!rg;
+  document.getElementById("shieldArmed").disabled=!!rg||s.guards.shield.on;
   document.getElementById("shieldFiles").innerHTML = sel?sel.secret_files.map(f=>`<div>› ${esc(f)}</div>`).join(""):"";
 
   // guards
