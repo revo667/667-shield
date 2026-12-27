@@ -182,14 +182,21 @@ impl App {
             return;
         }
         if on {
-            let Some(b) = self.browsers.get(self.selected).cloned() else {
+            // Windows guards every detected entry, so a stealer cannot simply
+            // read the browser (or Discord) that is not selected.
+            let targets = if cfg!(windows) {
+                self.browsers.clone()
+            } else {
+                self.browsers.get(self.selected).cloned().into_iter().collect()
+            };
+            if targets.is_empty() {
                 self.log.warn("ui", "select a browser before enabling Browser Shield");
                 return;
-            };
+            }
             let log = self.log.clone();
             let armed = self.shield_armed;
             self.shield
-                .start(move |stop| browser_shield::run(b, armed, &log, Duration::from_secs(2), stop));
+                .start(move |stop| browser_shield::run_all(targets, armed, &log, Duration::from_secs(2), stop));
         } else {
             self.shield.stop();
         }

@@ -74,6 +74,10 @@ pub fn browser_install_roots() -> Vec<PathBuf> {
                 r"Vivaldi\Application",
                 r"Programs\Opera",
                 r"Programs\Opera GX",
+                // Discord reads its own token store, so it must not be frozen.
+                "Discord",
+                "DiscordPTB",
+                "DiscordCanary",
             ] {
                 v.push(local.join(sub));
             }

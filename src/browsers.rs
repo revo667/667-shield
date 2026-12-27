@@ -14,6 +14,8 @@ pub enum Family {
     Chromium,
     /// Gecko-based (Firefox): cookies.sqlite / logins.json / key4.db per profile.
     Gecko,
+    /// A desktop app keeping a login token on disk (Discord).
+    App,
 }
 
 /// A browser found installed on this machine.
@@ -110,6 +112,11 @@ fn candidates() -> Vec<Candidate> {
         v.push(Candidate { name: "Opera GX", family: Family::Chromium, stems: &["opera", "opera_gx"], chromium_user_data: roaming.as_ref().map(|b| b.join(r"Opera Software\Opera GX Stable")), gecko_profiles_dir: None });
         v.push(Candidate { name: "Mozilla Firefox", family: Family::Gecko, stems: &["firefox"], chromium_user_data: None, gecko_profiles_dir: roaming.as_ref().map(|b| b.join(r"Mozilla\Firefox\Profiles")) });
         v.push(Candidate { name: "Zen Browser", family: Family::Gecko, stems: &["zen"], chromium_user_data: None, gecko_profiles_dir: roaming.as_ref().map(|b| b.join(r"zen\Profiles")) });
+        // Discord is Electron: `chromium_user_data` is its data dir.
+        let app = |sub: &str| roaming.as_ref().map(|b| b.join(sub));
+        v.push(Candidate { name: "Discord", family: Family::App, stems: &["discord"], chromium_user_data: app("discord"), gecko_profiles_dir: None });
+        v.push(Candidate { name: "Discord PTB", family: Family::App, stems: &["discordptb"], chromium_user_data: app("discordptb"), gecko_profiles_dir: None });
+        v.push(Candidate { name: "Discord Canary", family: Family::App, stems: &["discordcanary"], chromium_user_data: app("discordcanary"), gecko_profiles_dir: None });
     }
 
     #[cfg(target_os = "macos")]
@@ -141,17 +148,44 @@ fn candidates() -> Vec<Candidate> {
     v
 }
 
-/// Chromium secret files within a user-data dir's default profile.
+/// Chromium secret files across all profiles of a user-data dir. A profile is a
+/// direct child directory (`Default`, `Profile 1`, …) or, as in Opera, the
+/// user-data dir itself.
 fn chromium_secret_files(user_data: &Path) -> Vec<PathBuf> {
-    let p = user_data.join("Default");
-    let mut files = vec![
-        user_data.join("Local State"), // AES key (DPAPI/Keychain wrapped)
-        p.join("Network/Cookies"),     // newer Chromium
-        p.join("Cookies"),             // older Chromium
-        p.join("Login Data"),          // saved passwords
-        p.join("Web Data"),            // autofill, cards
-    ];
+    let mut profiles = vec![user_data.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(user_data) {
+        profiles.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+    }
+    let mut files = vec![user_data.join("Local State")]; // AES key (DPAPI/Keychain wrapped)
+    for p in profiles {
+        files.extend([
+            p.join("Network/Cookies"),        // newer Chromium
+            p.join("Cookies"),                // older Chromium
+            p.join("Login Data"),             // saved passwords
+            p.join("Login Data For Account"), // passwords synced to the account
+            p.join("Web Data"),               // autofill, cards
+        ]);
+    }
     files.retain(|f| f.exists());
+    // A root profile's `Network/Cookies` is also found as child `Network`'s `Cookies`.
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Discord's token stores: the LevelDB behind its Local Storage, and the
+/// `Local State` key that decrypts the tokens in it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn discord_secret_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join("Local State")];
+    files.retain(|f| f.exists());
+    if let Ok(rd) = std::fs::read_dir(root.join("Local Storage/leveldb")) {
+        files.extend(
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "ldb" || x == "log")),
+        );
+    }
     files
 }
 
@@ -182,6 +216,7 @@ pub fn detect_installed() -> Vec<Installed> {
         let secret_files = match c.family {
             Family::Chromium => c.chromium_user_data.as_deref().map(chromium_secret_files).unwrap_or_default(),
             Family::Gecko => c.gecko_profiles_dir.as_deref().map(gecko_secret_files).unwrap_or_default(),
+            Family::App => c.chromium_user_data.as_deref().map(discord_secret_files).unwrap_or_default(),
         };
         if secret_files.is_empty() {
             continue; // not installed, or no profile/secrets yet
@@ -230,5 +265,58 @@ mod tests {
         assert!(files.iter().any(|f| f.ends_with("Login Data")));
         // "Web Data" was never created, so it must be absent.
         assert!(!files.iter().any(|f| f.ends_with("Web Data")));
+    }
+
+    #[test]
+    fn chromium_covers_every_profile() {
+        let d = tempfile::tempdir().unwrap();
+        for p in ["Default/Network", "Profile 1/Network", "Guest Profile", "Crashpad"] {
+            std::fs::create_dir_all(d.path().join(p)).unwrap();
+        }
+        std::fs::write(d.path().join("Default/Network/Cookies"), b"x").unwrap();
+        std::fs::write(d.path().join("Profile 1/Network/Cookies"), b"x").unwrap();
+        std::fs::write(d.path().join("Profile 1/Login Data For Account"), b"x").unwrap();
+        let f = chromium_secret_files(d.path());
+        assert!(f.contains(&d.path().join("Default/Network/Cookies")));
+        assert!(f.contains(&d.path().join("Profile 1/Network/Cookies")));
+        assert!(f.contains(&d.path().join("Profile 1/Login Data For Account")));
+    }
+
+    #[test]
+    fn opera_profile_at_user_data_root_is_covered() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Login Data"), b"x").unwrap();
+        assert!(chromium_secret_files(d.path()).contains(&d.path().join("Login Data")));
+    }
+
+    #[test]
+    fn root_profile_cookies_are_listed_once() {
+        // The root's `Network` child itself holds a `Cookies` file.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Network")).unwrap();
+        std::fs::write(d.path().join("Network/Cookies"), b"x").unwrap();
+        assert_eq!(chromium_secret_files(d.path()), [d.path().join("Network/Cookies")]);
+    }
+
+    #[test]
+    fn discord_token_store_is_covered() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("Local Storage/leveldb");
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(d.path().join("Local State"), b"{}").unwrap();
+        std::fs::write(db.join("000005.ldb"), b"x").unwrap();
+        std::fs::write(db.join("000006.log"), b"x").unwrap();
+        assert_eq!(discord_secret_files(d.path()).len(), 3);
+    }
+
+    #[test]
+    fn discord_leveldb_bookkeeping_is_not_a_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("Local Storage/leveldb");
+        std::fs::create_dir_all(&db).unwrap();
+        for name in ["CURRENT", "LOCK", "LOG", "MANIFEST-000001"] {
+            std::fs::write(db.join(name), b"x").unwrap();
+        }
+        assert!(discord_secret_files(d.path()).is_empty());
     }
 }
