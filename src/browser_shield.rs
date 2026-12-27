@@ -356,6 +356,45 @@ pub fn windows_verdict(exe: &str, signature: Option<&Signature>, env: &WinDirs) 
     }
 }
 
+/// Make text from an untrusted file safe to log: no control characters or
+/// invisible formatting (which could forge or disguise a line), and not long.
+#[cfg(any(windows, test))]
+fn printable(text: &str) -> String {
+    const MAX: usize = 64;
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let mut kept = text.chars().filter(|&c| !hidden(c));
+    let mut out: String = kept.by_ref().take(MAX).collect();
+    if kept.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// What a signature names, for the log.
+#[cfg(any(windows, test))]
+fn describe(s: &Signature) -> String {
+    let [org, product, original] = [&s.org, &s.product, &s.original_name].map(|t| printable(t));
+    format!("imza: kuruluş=\"{org}\", ürün=\"{product}\", özgün ad=\"{original}\"")
+}
+
+/// A verdict with what the log should say about it.
+struct Finding {
+    verdict: Verdict,
+    /// Alert-only just until the signature can be checked; see
+    /// [`Trust::recheck`].
+    provisional: bool,
+    /// Why a program in a browser's folder is not that browser.
+    detail: Option<String>,
+}
+
+impl From<Verdict> for Finding {
+    fn from(verdict: Verdict) -> Self {
+        Self { verdict, provisional: false, detail: None }
+    }
+}
+
 /// Failed checks in a row before the program is treated as an intruder.
 #[cfg(any(windows, test))]
 const MAX_TRIES: u32 = 4;
@@ -391,11 +430,6 @@ impl Retries {
         } else {
             Verdict::Intruder
         }
-    }
-
-    /// Is `exe` still within its grace period?
-    fn pending(&self, exe: &str) -> bool {
-        self.0.get(&exe.to_ascii_lowercase()).is_some_and(|(tries, _)| *tries < MAX_TRIES)
     }
 
     /// A check of `exe` was completed, whatever it found.
@@ -561,34 +595,50 @@ impl Trust {
     /// image: Windows offers no equivalent of macOS's check of a live process.
     /// `pid` only finds a cached answer, so a process that has already exited
     /// is judged as well, by the file it was started from.
-    #[cfg(windows)]
-    pub fn verdict(&mut self, pid: u32, _name: &str, exe: Option<&Path>) -> Verdict {
-        use crate::authenticode::Check;
-        let Some(exe) = exe else { return Verdict::Intruder };
-        let Some(path) = exe.to_str() else { return Verdict::Intruder };
-        // Checking hashes the whole file, so only do it where it can matter.
-        if !matches!(windows_rule(path, &self.dirs), Some(WinRule::Signed(_))) {
-            return windows_verdict(path, None, &self.dirs);
-        }
-        let signature = match self.signature(pid, exe) {
-            Check::Unchecked => return self.retries.failed(path, std::time::Instant::now()),
-            Check::Signed(signature) => Some(signature),
-            Check::Unsigned => None,
-        };
-        self.retries.settled(path);
-        windows_verdict(path, signature.as_ref(), &self.dirs)
+    pub fn verdict(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> Verdict {
+        self.examine(pid, name, exe).verdict
     }
 
-    /// Check the signature of `exe`, once per process and file version.
     #[cfg(windows)]
-    fn signature(&mut self, pid: u32, exe: &Path) -> crate::authenticode::Check {
+    fn examine(&mut self, pid: u32, _name: &str, exe: Option<&Path>) -> Finding {
+        use crate::authenticode::Check;
+        let Some(exe) = exe else { return Verdict::Intruder.into() };
+        let Some(path) = exe.to_str() else { return Verdict::Intruder.into() };
+        // Checking hashes the whole file, so only do it where it can matter.
+        let Some(WinRule::Signed(expected)) = windows_rule(path, &self.dirs) else {
+            return windows_verdict(path, None, &self.dirs).into();
+        };
+        let (signature, detail) = match self.signature(pid, exe, expected.org) {
+            Check::Unchecked => {
+                let verdict = self.retries.failed(path, std::time::Instant::now());
+                return Finding {
+                    verdict,
+                    provisional: verdict == Verdict::AlertOnly,
+                    detail: Some("imza doğrulanamadı".into()),
+                };
+            }
+            Check::Signed(signature) => {
+                let detail = describe(&signature);
+                (Some(signature), detail)
+            }
+            Check::Unsigned => (None, "geçerli imza yok".into()),
+        };
+        self.retries.settled(path);
+        let verdict = windows_verdict(path, signature.as_ref(), &self.dirs);
+        Finding { verdict, provisional: false, detail: Some(detail) }
+    }
+
+    /// Check the signature of `exe`, once per process and file version. `org`
+    /// follows from the path, so it needs no place in the key.
+    #[cfg(windows)]
+    fn signature(&mut self, pid: u32, exe: &Path, org: &str) -> crate::authenticode::Check {
         use crate::authenticode::{check, Check};
         let Some(file) = file_id(exe) else { return Check::Unchecked };
         let key = process_started(pid).map(|started| (pid, started, file.clone()));
         if let Some(known) = key.as_ref().and_then(|k| self.signatures.get(k)) {
             return Check::Signed(known.clone());
         }
-        let result = check(exe);
+        let result = check(exe, org);
         // Swapped meanwhile: the answer fits neither version.
         if file_id(exe) != Some(file) {
             return Check::Unchecked;
@@ -602,25 +652,16 @@ impl Trust {
         result
     }
 
-    /// Is an alert-only verdict on `exe` only for want of a completed check?
-    #[cfg(windows)]
-    fn is_provisional(&self, exe: Option<&str>) -> bool {
-        exe.is_some_and(|e| self.retries.pending(e))
-    }
-
-    #[cfg(not(windows))]
-    fn is_provisional(&self, _exe: Option<&str>) -> bool {
-        false
-    }
-
     /// Judge an access and log it unless it is trusted. The caller contains
     /// [`Verdict::Intruder`] only, and calls [`Trust::recheck`] every couple of
     /// seconds.
     pub fn judge(&mut self, access: &Access, log: &EventLog) -> Verdict {
-        let verdict = self.verdict(access.pid, &access.name, access.exe.as_deref().map(Path::new));
-        let provisional = verdict == Verdict::AlertOnly && self.is_provisional(access.exe.as_deref());
-        self.report(access, verdict, provisional, log);
-        verdict
+        // Read before the check, which takes a while: the process may exit
+        // meanwhile and its pid go to another.
+        let started = process_started(access.pid);
+        let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new));
+        self.report(access, started, &finding, log);
+        finding.verdict
     }
 
     /// Judge again the running processes whose signature could not be checked
@@ -638,22 +679,22 @@ impl Trust {
             }
             let running = process_started(a.access.pid) == a.started;
             if running && a.provisional {
-                again.push(a.access.clone());
+                again.push((a.access.clone(), a.started));
             }
             running && !a.provisional
         });
         let mut found: Vec<Access> = Vec::new();
-        for access in again {
-            match self.verdict(access.pid, &access.name, access.exe.as_deref().map(Path::new)) {
+        for (access, started) in again {
+            let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new));
+            match finding.verdict {
                 Verdict::Trusted => {}
                 // Still undecided. Already logged, so only keep it on the list.
-                Verdict::AlertOnly => {
-                    let started = process_started(access.pid);
-                    self.alerted.push(Alerted { access, started, provisional: true });
-                }
+                Verdict::AlertOnly => self.alerted.push(Alerted { access, started, provisional: true }),
+                // Exited during the check: its pid may be another process now.
+                Verdict::Intruder if process_started(access.pid) != started => {}
                 Verdict::Intruder => {
                     if !found.iter().any(|f| f.pid == access.pid) {
-                        self.report(&access, Verdict::Intruder, false, log);
+                        self.report(&access, started, &finding, log);
                         found.push(access);
                     }
                 }
@@ -663,13 +704,14 @@ impl Trust {
     }
 
     /// Log an access unless it is trusted; alert-only ones once per process and
-    /// file. Returns whether to contain the process.
-    fn report(&mut self, access: &Access, verdict: Verdict, provisional: bool, log: &EventLog) -> bool {
+    /// file. `started` is when the judged process started. Returns whether to
+    /// contain the process.
+    fn report(&mut self, access: &Access, started: Option<u64>, finding: &Finding, log: &EventLog) -> bool {
+        let &Finding { verdict, provisional, ref detail } = finding;
         let Access { pid, name, file, .. } = access;
         match verdict {
             Verdict::Trusted => {}
             Verdict::AlertOnly => {
-                let started = process_started(*pid);
                 if self.alerted.iter().any(|a| a.access == *access && a.started == started) {
                     return false;
                 }
@@ -685,20 +727,20 @@ impl Trust {
                 log.alert("browser-shield", format!("{name} (pid={pid}) {file} dosyasını açtı. {why}"));
             }
             Verdict::Intruder => {
-                log.alert("browser-shield", format!("non-browser process pid={pid} ({name}) opened {file}"))
+                let detail = detail.as_ref().map(|d| format!(" ({d})")).unwrap_or_default();
+                log.alert("browser-shield", format!("non-browser process pid={pid} ({name}) opened {file}{detail}"))
             }
         }
         verdict == Verdict::Intruder
     }
 
-    /// Like [`Trust::is_trusted`], as a [`Verdict`]. Only Windows has
-    /// alert-only processes.
+    /// Only Windows has alert-only processes.
     #[cfg(not(windows))]
-    pub fn verdict(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> Verdict {
+    fn examine(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> Finding {
         if self.recognises(pid, name, exe) {
-            Verdict::Trusted
+            Verdict::Trusted.into()
         } else {
-            Verdict::Intruder
+            Verdict::Intruder.into()
         }
     }
 
@@ -1256,6 +1298,7 @@ mod tests {
             (PF, r"WindowsApps\Mozilla.Firefox_162.0.2.0_x64__n80bbvh6b1yt2\VFS\ProgramFiles\Firefox Package Root\firefox.exe", "Mozilla Corporation", "Firefox", "firefox.exe"),
             (PF, r"BraveSoftware\Brave-Browser\Application\brave.exe", "Brave Software, Inc.", "Brave Browser", "brave.exe"),
             (PF, r"BraveSoftware\Brave-Browser-Beta\Application\brave.exe", "Brave Software, Inc.", "Brave Browser Beta", "brave.exe"),
+            (PF, r"BraveSoftware\Brave-Browser-Dev\Application\brave.exe", "Brave Software, Inc.", "Brave Browser Dev", "brave.exe"),
             (LOCAL, r"BraveSoftware\Brave-Browser-Nightly\Application\brave.exe", "Brave Software, Inc.", "Brave Browser Nightly", "brave.exe"),
             (LOCAL, r"Vivaldi\Application\vivaldi.exe", "Vivaldi Technologies AS", "Vivaldi", "vivaldi.exe"),
             (LOCAL, r"Programs\Opera\opera.exe", "Opera Norway AS", "Opera Internet Browser", ""),
@@ -1318,13 +1361,11 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(retries.failed("A.EXE", at(0)), Verdict::AlertOnly);
         }
-        assert!(retries.pending("a.exe"));
         assert_eq!(retries.failed("a.exe", at(2)), Verdict::AlertOnly);
         assert_eq!(retries.failed("a.exe", at(4)), Verdict::AlertOnly);
         assert_eq!(retries.failed("a.exe", at(6)), Verdict::Intruder);
         // Waiting or starting again does not earn a new grace period...
         assert_eq!(retries.failed("a.exe", at(9000)), Verdict::Intruder);
-        assert!(!retries.pending("a.exe"));
         // ...only a completed check does. Other files are counted separately.
         assert_eq!(retries.failed("b.exe", at(6)), Verdict::AlertOnly);
         retries.settled("a.exe");
@@ -1409,18 +1450,20 @@ mod tests {
         let mut trust = Trust::new(&chrome());
         let access = |pid, file: &str| Access { pid, name: "x.exe".into(), exe: None, file: file.into() };
         for _ in 0..3 {
-            assert!(!trust.report(&access(7, "Cookies"), Verdict::Trusted, false, &log));
+            assert!(!trust.report(&access(7, "Cookies"), None, &Verdict::Trusted.into(), &log));
         }
         assert_eq!(log.len(), 0);
         for _ in 0..3 {
-            assert!(!trust.report(&access(7, "Cookies"), Verdict::AlertOnly, false, &log));
+            assert!(!trust.report(&access(7, "Cookies"), None, &Verdict::AlertOnly.into(), &log));
         }
         assert_eq!(log.len(), 1);
-        trust.report(&access(7, "Login Data"), Verdict::AlertOnly, false, &log);
-        trust.report(&access(8, "Cookies"), Verdict::AlertOnly, false, &log);
-        assert_eq!(log.len(), 3, "each process and file is worth one alert");
-        assert!(trust.report(&access(7, "Cookies"), Verdict::Intruder, false, &log));
-        assert_eq!(log.len(), 4);
+        trust.report(&access(7, "Login Data"), None, &Verdict::AlertOnly.into(), &log);
+        trust.report(&access(8, "Cookies"), None, &Verdict::AlertOnly.into(), &log);
+        // The pid now belongs to another process.
+        trust.report(&access(7, "Cookies"), Some(2), &Verdict::AlertOnly.into(), &log);
+        assert_eq!(log.len(), 4, "each process and file is worth one alert");
+        assert!(trust.report(&access(7, "Cookies"), None, &Verdict::Intruder.into(), &log));
+        assert_eq!(log.len(), 5);
         assert!(log.snapshot().iter().all(|e| e.severity == crate::Severity::Alert));
     }
 
@@ -1435,6 +1478,51 @@ mod tests {
         assert_eq!(verdict(format!(r"{}\System32\cmd.exe", dirs.system_root)), Verdict::Intruder);
         // Right folder, but no file to check: provisional, see `Trust::recheck`.
         assert_eq!(verdict(format!(r"{}\Google\Chrome\Application\no-such.exe", dirs.program_files)), Verdict::AlertOnly);
+    }
+
+    #[test]
+    fn what_an_untrusted_file_says_is_cleaned_before_logging() {
+        assert_eq!(printable("Brave Browser Dev"), "Brave Browser Dev");
+        assert_eq!(printable("Ürün ® 7"), "Ürün ® 7");
+        // Line breaks and terminal escapes forge log lines; direction marks
+        // make text read as something else.
+        assert_eq!(printable("a\r\n[ALERT]\u{1b}[2J\0\u{85}\u{2028}\u{202e}exe\u{2066}\u{feff}"), "a[ALERT][2Jexe");
+        let long = printable(&"x".repeat(70_000));
+        assert_eq!(long.chars().count(), 65);
+        assert!(long.ends_with('…'));
+
+        let found = describe(&signed("Evil\nCorp", "Brave Browser Dev", ""));
+        assert!(found.contains("EvilCorp") && found.contains("Brave Browser Dev"), "{found}");
+        assert!(!found.contains('\n'));
+    }
+
+    #[test]
+    fn intruder_alert_says_what_the_signature_named() {
+        let log = EventLog::new(false);
+        let access = Access { pid: 7, name: "x.exe".into(), exe: None, file: "Cookies".into() };
+        let finding = Finding { detail: Some("imza: X".into()), ..Verdict::Intruder.into() };
+        Trust::new(&chrome()).report(&access, None, &finding, &log);
+        let message = &log.snapshot()[0].message;
+        assert!(message.starts_with("non-browser process pid=7 (x.exe) opened Cookies"), "{message}");
+        assert!(message.contains("imza: X"), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recheck_never_follows_a_reused_pid() {
+        let (_local, exe, mut trust) = per_user_chrome();
+        let log = EventLog::new(false);
+        let me = std::process::id();
+        let access = Access { pid: me, name: "chrome.exe".into(), exe: Some(exe.display().to_string()), file: "Cookies".into() };
+        // Unsigned, so an intruder if it were still the same process.
+        let entry = |started| Alerted { access: access.clone(), started, provisional: true };
+        trust.alerted.push(entry(Some(1)));
+        assert!(trust.recheck(&log).is_empty());
+        assert!(trust.alerted.is_empty());
+        trust.alerted.push(entry(process_started(me)));
+        assert_eq!(trust.recheck(&log), std::slice::from_ref(&access));
+        let message = &log.snapshot()[0].message;
+        assert!(message.contains("geçerli imza yok"), "{message}");
     }
 
     /// A Chrome guard whose `%LOCALAPPDATA%` is a temporary folder, with an
@@ -1495,6 +1583,7 @@ mod tests {
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
         assert_eq!(trust.judge(&access, &log), Verdict::AlertOnly);
         assert!(trust.recheck(&log).is_empty(), "still within the grace period");
+        assert_eq!(trust.alerted[0].started, process_started(access.pid));
         // Out of tries: the process is contained though it opened nothing new.
         let long_ago = std::time::Instant::now() - RETRY_GAP;
         for tries in trust.retries.0.values_mut() {
