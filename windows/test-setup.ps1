@@ -19,10 +19,18 @@ function Invoke-Setup([string]$File, [string]$LogName) {
 try {
     Invoke-Setup (Resolve-Path 'dist/667-Shield-Setup.exe').Path 'install.log'
     if (!(Test-Path "$root\667 Shield.exe")) { throw 'Desktop executable missing' }
-    $task = Get-ShieldTask
-    if ($task.Principal.RunLevel -ne 'Highest' -or $task.Actions.Execute -ne "$root\shield667.exe" -or
-        $task.Actions.Arguments -ne 'run --resident') { throw 'Unexpected task configuration' }
-    Write-Host "Verified logon task configuration. Task state: $($task.State)"
+    # Read the scheduler's native values; CIM may expose RunLevel as a number.
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $task = $service.GetFolder('\').GetTask('667 Shield')
+    $action = $task.Definition.Actions.Item(1)
+    $level = $task.Definition.Principal.RunLevel
+    Write-Host "Level $level, action $($action.Path), arguments $($action.Arguments), state $($task.State)"
+    if ($level -ne 1 -or $action.Path -ne "$root\shield667.exe" -or
+        $action.Arguments -ne 'run --resident') { throw 'Unexpected task configuration' }
+} catch {
+    Get-Content "$env:RUNNER_TEMP/install.log" -Tail 36
+    throw
 } finally {
     if (Test-Path "$root\unins000.exe") {
         Invoke-Setup "$root\unins000.exe" 'uninstall.log'
