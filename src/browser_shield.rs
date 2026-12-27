@@ -152,11 +152,15 @@ pub fn is_legitimate(
 /// every other installed browser's** — otherwise legitimate cross-browser
 /// import flows (Zen reading Chrome's `Local State` on first run, Edge
 /// migrating Chrome bookmarks, etc.) would be mistaken for a stealer and
-/// frozen. Elsewhere it falls back to [`is_legitimate`].
+/// frozen. Elsewhere it falls back to [`is_legitimate`], which off macOS is
+/// applied to this browser and every peer for the same reason.
 pub struct Trust {
     browser: Installed,
     browser_roots: Vec<PathBuf>,
     daemon_roots: Vec<PathBuf>,
+    /// The other installed browsers, which may read this one's files too.
+    #[cfg(not(target_os = "macos"))]
+    peers: Vec<Installed>,
     /// Union of this browser's Team IDs and every peer browser's Team IDs.
     /// Any process signed by one of these is a browser, not a stealer.
     #[cfg(target_os = "macos")]
@@ -166,7 +170,7 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// A guard that trusts only this one browser's signers. Prefer
+    /// A guard that trusts only this one browser. Prefer
     /// [`Trust::with_peers`] in production so other installed browsers (which
     /// legitimately read each other's profile files during import) are not
     /// mistaken for stealers.
@@ -174,9 +178,9 @@ impl Trust {
         Self::with_peers(browser, std::slice::from_ref(browser))
     }
 
-    /// A guard whose trusted-signer set is the union of `browser`'s Team IDs
-    /// and every entry in `peers` (typically every installed browser,
-    /// including `browser` itself — duplicates are dropped).
+    /// A guard that trusts `browser` and every entry in `peers` (typically every
+    /// installed browser, including `browser` itself). On macOS that is the
+    /// union of their Team IDs, duplicates dropped.
     pub fn with_peers(browser: &Installed, peers: &[Installed]) -> Self {
         #[cfg(target_os = "macos")]
         let trusted_team_ids: Vec<String> = {
@@ -195,12 +199,12 @@ impl Trust {
             }
             ids
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = peers;
         Self {
             browser: browser.clone(),
             browser_roots: browser_install_roots(),
             daemon_roots: os_daemon_roots(),
+            #[cfg(not(target_os = "macos"))]
+            peers: peers.to_vec(),
             #[cfg(target_os = "macos")]
             trusted_team_ids,
             #[cfg(target_os = "macos")]
@@ -227,7 +231,12 @@ impl Trust {
                 .or_insert_with(|| crate::codesign::running_signed_by(pid, team_ids));
         }
         let _ = pid; // only the signature check needs it
-        is_legitimate(&self.browser, name, Some(exe), &self.browser_roots, &self.daemon_roots)
+        let legit = |b: &Installed| is_legitimate(b, name, Some(exe), &self.browser_roots, &self.daemon_roots);
+        #[cfg(not(target_os = "macos"))]
+        if self.peers.iter().any(legit) {
+            return true;
+        }
+        legit(&self.browser)
     }
 
     /// Live-event variant: the kernel already reported the signer's Team ID,
@@ -689,6 +698,37 @@ mod tests {
         // Unknown signer touching Chrome's files is still rejected.
         let bad = crate::eslog::FileEvent { team_id: Some("ZZZZZZZZZZ".into()), ..zen_ev };
         assert!(!trust.is_trusted_event(&bad));
+    }
+
+    /// Chrome's guard on a machine that also has Edge, with a fixed install root.
+    #[cfg(not(target_os = "macos"))]
+    fn chrome_guard_beside_edge() -> Trust {
+        let mut edge = chrome();
+        edge.name = "Microsoft Edge".into();
+        edge.process_stems = vec!["msedge".into()];
+        let mut trust = Trust::with_peers(&chrome(), &[chrome(), edge]);
+        trust.browser_roots = vec![PathBuf::from("/Applications")];
+        trust
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn peer_browser_reading_another_profile_is_trusted() {
+        // Edge importing Chrome's data must not be frozen by Chrome's guard.
+        let mut trust = chrome_guard_beside_edge();
+        assert!(trust.is_trusted(7, "msedge.exe", Some(Path::new("/Applications/Edge/msedge.exe"))));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn peer_named_impostors_are_not_trusted() {
+        let mut trust = chrome_guard_beside_edge();
+        assert!(!trust.is_trusted(7, "msedge.exe", Some(Path::new("/Users/x/Downloads/msedge.exe"))));
+        assert!(!trust.is_trusted(7, "msedge.exe", Some(Path::new("/tmp/msedge.exe"))));
+        // Without peers only the guarded browser is trusted.
+        let mut alone = Trust::new(&chrome());
+        alone.browser_roots = vec![PathBuf::from("/Applications")];
+        assert!(!alone.is_trusted(7, "msedge.exe", Some(Path::new("/Applications/Edge/msedge.exe"))));
     }
 
     #[cfg(target_os = "macos")]
