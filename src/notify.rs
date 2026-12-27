@@ -23,8 +23,11 @@ const MIN_GAP: Duration = Duration::from_millis(900);
 /// Suppress an identical body repeated within this window.
 const DEDUPE_WINDOW: Duration = Duration::from_secs(8);
 
-/// Last pop-up we showed: when, and its body text (for de-duplication).
-static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+/// Last pop-up of one kind: when, and its body text (for de-duplication).
+type Last = Mutex<Option<(Instant, String)>>;
+static LAST: Last = Mutex::new(None);
+/// Urgent ones are throttled among themselves only.
+static LAST_URGENT: Last = Mutex::new(None);
 
 /// Decide whether this event deserves a pop-up, and show one if so.
 ///
@@ -35,7 +38,7 @@ pub fn maybe_alert(ev: &Event) {
         return;
     }
     let body = format!("{}: {}", ev.source, ev.message);
-    if !throttle_ok(&body) {
+    if !throttle_ok(&LAST, &body) {
         return;
     }
     let title = match ev.severity {
@@ -45,11 +48,19 @@ pub fn maybe_alert(ev: &Event) {
     show(title, &body);
 }
 
+/// Show an alert that tells the user what to do, even if another pop-up was
+/// shown a moment ago.
+pub fn urgent(ev: &Event) {
+    if throttle_ok(&LAST_URGENT, &ev.message) {
+        show("667 Shield — tehdit", &ev.message);
+    }
+}
+
 /// `true` if enough time has passed (and this is not an immediate duplicate)
 /// to show another pop-up. Updates the throttle state when it returns `true`.
-fn throttle_ok(body: &str) -> bool {
+fn throttle_ok(last: &Last, body: &str) -> bool {
     let now = Instant::now();
-    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = last.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, last_body)) = g.as_ref() {
         let elapsed = now.saturating_duration_since(*at);
         if elapsed < MIN_GAP {
@@ -173,11 +184,13 @@ fn win_toast_script(title: &str, body: &str) -> String {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn ps_escape(s: &str) -> String {
     // The text sits inside a PowerShell single-quoted literal: double any
     // single quote, and flatten newlines so the one-liner stays one line.
-    s.replace('\'', "''").replace(['\n', '\r'], " ")
+    // PowerShell also ends the literal at the typographic quotes, and file
+    // names in the text are chosen by whoever is being caught.
+    s.replace(['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "''").replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
@@ -204,8 +217,16 @@ mod tests {
         // Reset state, then the same body twice in a row: first allowed,
         // second suppressed by the min-gap / dedupe rule.
         *LAST.lock().unwrap() = None;
-        assert!(throttle_ok("watchdog: stealer X"));
-        assert!(!throttle_ok("watchdog: stealer X"));
+        assert!(throttle_ok(&LAST, "watchdog: stealer X"));
+        assert!(!throttle_ok(&LAST, "watchdog: stealer X"));
+        // What the user has to know still gets through.
+        assert!(throttle_ok(&LAST_URGENT, "olay 1"));
+        assert!(!throttle_ok(&LAST_URGENT, "olay 1"));
+    }
+
+    #[test]
+    fn no_quote_leaves_the_powershell_literal() {
+        assert_eq!(ps_escape("a'b\u{2019}; calc \u{2018}\u{201a}\u{201b}\n"), format!("a''b''; calc {} ", "'".repeat(6)));
     }
 
     #[test]

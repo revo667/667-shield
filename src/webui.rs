@@ -406,6 +406,33 @@ pub fn running_instance() -> Option<String> {
     })
 }
 
+/// The open incidents of the 667 Shield running on this machine, asked over
+/// its dashboard. Any program could answer in its place, so this is not proof.
+#[cfg(windows)]
+pub fn running_incidents() -> Option<Vec<crate::trusted::Open>> {
+    let (agent, url, token) = running_api()?;
+    let state = agent.get(&format!("{url}/api/state")).set(TOKEN_HEADER, &token).call().ok()?;
+    let state: Value = state.into_json().ok()?;
+    let open = state.get("incidents")?.as_array()?.iter().filter(|i| i["open"] == true);
+    Some(open.filter_map(|i| serde_json::from_value(i.clone()).ok()).collect())
+}
+
+/// Where to call the API of a running dashboard, and the token its page holds.
+#[cfg(windows)]
+fn running_api() -> Option<(ureq::Agent, String, String)> {
+    let url = running_instance()?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let page = agent.get(&url).call().ok()?.into_string().ok()?;
+    Some((agent, url, page_token(&page)?))
+}
+
+/// The session token in a dashboard page.
+#[cfg(any(windows, test))]
+fn page_token(page: &str) -> Option<String> {
+    let (token, _) = page.split_once("const TOKEN=\"")?.1.split_once('"')?;
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| token.to_string())
+}
+
 /// How [`serve`] starts.
 pub struct ServeOptions {
     /// Open the dashboard in the default browser once the server is up.
@@ -693,6 +720,14 @@ mod tests {
         assert!(is_dashboard_page(&INDEX_HTML.replace(TOKEN_PLACEHOLDER, "abc")));
         assert!(!is_dashboard_page("<html><title>Some other app</title></html>"));
         assert!(!is_dashboard_page("{\"error\":\"forbidden\"}"));
+    }
+
+    #[test]
+    fn the_token_is_found_in_the_page() {
+        let token = new_token().unwrap();
+        assert_eq!(page_token(&INDEX_HTML.replace(TOKEN_PLACEHOLDER, &token)), Some(token));
+        assert_eq!(page_token(INDEX_HTML), None);
+        assert_eq!(page_token("const TOKEN=\"a\r\nX: y\""), None);
     }
 
     #[test]

@@ -85,17 +85,27 @@ impl EventLog {
     }
 
     pub fn push(&self, severity: Severity, source: &str, message: impl Into<String>) {
+        self.record(severity, source, message.into(), crate::notify::maybe_alert)
+    }
+
+    /// An alert that says what the user has to do. Its pop-up is not lost in
+    /// the burst of events around it.
+    pub fn urgent(&self, source: &str, message: impl Into<String>) {
+        self.record(Severity::Alert, source, message.into(), crate::notify::urgent)
+    }
+
+    fn record(&self, severity: Severity, source: &str, message: String, notify: fn(&Event)) {
         let ev = Event {
             at: Local::now(),
             severity,
             source: source.to_string(),
-            message: message.into(),
+            message,
         };
         if self.echo {
             eprintln!("{ev}");
         }
         if self.notify {
-            crate::notify::maybe_alert(&ev);
+            notify(&ev);
         }
         // A poisoned lock means another thread panicked while holding it; the
         // log is non-critical, so recover the guard and keep running.

@@ -40,6 +40,7 @@ pub mod platform;
 pub mod scanner;
 pub mod service;
 pub mod threat_db;
+pub mod trusted;
 pub mod watchdog;
 pub mod webhook;
 pub mod webui;

@@ -7,11 +7,14 @@
 //! process is immediately frozen so it cannot finish reading/exfiltrating, and
 //! the user is alerted to decide.
 //!
-//! Two ways of seeing the accesses:
+//! Ways of seeing the accesses:
 //!
 //! * **Live (macOS, as root):** Endpoint Security events via `eslogger` report
 //!   every open/copy of a secret file as it happens, so even a stealer that
 //!   copies a file in milliseconds is seen. See [`crate::eslog`].
+//! * **Live (Windows, as administrator):** the shield switches on file-read
+//!   auditing for the profile folders and receives the events. See
+//!   [`crate::winaudit`] and `live`.
 //! * **Polling (everywhere else):** every couple of seconds ask the OS which
 //!   processes hold the files open (`lsof` / Restart Manager). Cheap, but only
 //!   catches readers that keep a file open across a poll; a fast copy slips
@@ -26,9 +29,13 @@
 //! On Windows it means *running from the browser's install folder and carrying
 //! the vendor's Authenticode signature for that very browser* (see [`windows_verdict`]).
 
+mod live;
+
+pub use live::{live_blocker, live_state, LiveState};
+
 use crate::browsers::Installed;
 use crate::log::EventLog;
-use crate::platform;
+use crate::{incident, platform};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +50,10 @@ pub struct Access {
     pub name: String,
     pub exe: Option<String>,
     pub file: String,
+    /// When the process started, as [`platform::find_process`] tells it, taken
+    /// when the access was noticed: with the pid it names one process for good.
+    /// `None` where it is not known.
+    pub started: Option<u64>,
 }
 
 /// Parse `lsof -t` output (one PID per line) into a de-duplicated PID list.
@@ -358,7 +369,6 @@ pub fn windows_verdict(exe: &str, signature: Option<&Signature>, env: &WinDirs) 
 
 /// Make text from an untrusted file safe to log: no control characters or
 /// invisible formatting (which could forge or disguise a line), and not long.
-#[cfg(any(windows, test))]
 fn printable(text: &str) -> String {
     const MAX: usize = 64;
     let hidden = |c: char| {
@@ -407,7 +417,9 @@ const RETRY_GAP: Duration = Duration::from_secs(1);
 /// the number of tries and the time of the last one. A browser being updated is
 /// unreadable for a moment and must not be frozen for that; a stealer could
 /// make its own file unreadable, so the grace period belongs to the path (a
-/// restart does not renew it) and ends after [`MAX_TRIES`].
+/// restart does not renew it) and ends after [`MAX_TRIES`]. Only a completed
+/// check that finds the real browser clears the count: otherwise an intruder
+/// started from the same path would earn the next one a new grace period.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct Retries(std::collections::HashMap<String, (u32, std::time::Instant)>);
@@ -432,7 +444,7 @@ impl Retries {
         }
     }
 
-    /// A check of `exe` was completed, whatever it found.
+    /// `exe` was checked and is the browser.
     fn settled(&mut self, exe: &str) {
         self.0.remove(&exe.to_ascii_lowercase());
     }
@@ -502,6 +514,12 @@ pub struct Trust {
     signatures: std::collections::HashMap<(u32, u64, FileId), Signature>,
     #[cfg(windows)]
     retries: Retries,
+    /// Programs the user vouched for, and the SHA-256 of those that ran, by
+    /// process and file version.
+    #[cfg(windows)]
+    user: crate::trusted::Watched,
+    #[cfg(windows)]
+    hashes: std::collections::HashMap<(u32, u64, FileId), String>,
     /// Alert-only accesses already logged, so a file held open is not
     /// reported on every pass.
     alerted: Vec<Alerted>,
@@ -539,7 +557,25 @@ impl Trust {
     /// installed browser, including `browser` itself). On macOS that is the
     /// union of their Team IDs, duplicates dropped. Windows needs neither list:
     /// its table already covers every supported browser.
-    #[cfg_attr(windows, allow(unused_variables))]
+    #[cfg(windows)]
+    pub fn with_peers(_browser: &Installed, _peers: &[Installed]) -> Self {
+        Self::any_browser()
+    }
+
+    /// A guard that trusts every supported browser.
+    #[cfg(windows)]
+    pub fn any_browser() -> Self {
+        Self {
+            dirs: WinDirs::current(),
+            signatures: std::collections::HashMap::new(),
+            retries: Retries::default(),
+            user: crate::trusted::Watched::system(),
+            hashes: std::collections::HashMap::new(),
+            alerted: Vec::new(),
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn with_peers(browser: &Installed, peers: &[Installed]) -> Self {
         #[cfg(target_os = "macos")]
         let trusted_team_ids: Vec<String> = {
@@ -559,20 +595,11 @@ impl Trust {
             ids
         };
         Self {
-            #[cfg(not(windows))]
             browser: browser.clone(),
-            #[cfg(not(windows))]
             browser_roots: browser_install_roots(),
-            #[cfg(not(windows))]
             daemon_roots: os_daemon_roots(),
-            #[cfg(windows)]
-            dirs: WinDirs::current(),
-            #[cfg(windows)]
-            signatures: std::collections::HashMap::new(),
-            #[cfg(windows)]
-            retries: Retries::default(),
             alerted: Vec::new(),
-            #[cfg(not(any(target_os = "macos", windows)))]
+            #[cfg(not(target_os = "macos"))]
             peers: peers.to_vec(),
             #[cfg(target_os = "macos")]
             trusted_team_ids,
@@ -596,19 +623,29 @@ impl Trust {
     /// `pid` only finds a cached answer, so a process that has already exited
     /// is judged as well, by the file it was started from.
     pub fn verdict(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> Verdict {
-        self.examine(pid, name, exe).verdict
+        self.examine(pid, name, exe, process_started(pid)).verdict
     }
 
+    /// `started` belongs to the process to judge, which may not be the one that
+    /// has its pid now.
     #[cfg(windows)]
-    fn examine(&mut self, pid: u32, _name: &str, exe: Option<&Path>) -> Finding {
+    fn examine(&mut self, pid: u32, _name: &str, exe: Option<&Path>, started: Option<u64>) -> Finding {
         use crate::authenticode::Check;
+        // The kernel, for example reading on behalf of a network share.
+        if pid <= 4 {
+            return Verdict::AlertOnly.into();
+        }
         let Some(exe) = exe else { return Verdict::Intruder.into() };
         let Some(path) = exe.to_str() else { return Verdict::Intruder.into() };
+        self.user.refresh();
+        if self.vouched(pid, started, exe) {
+            return Verdict::Trusted.into();
+        }
         // Checking hashes the whole file, so only do it where it can matter.
         let Some(WinRule::Signed(expected)) = windows_rule(path, &self.dirs) else {
             return windows_verdict(path, None, &self.dirs).into();
         };
-        let (signature, detail) = match self.signature(pid, exe, expected.org) {
+        let (signature, detail) = match self.signature(pid, started, exe, expected.org) {
             Check::Unchecked => {
                 let verdict = self.retries.failed(path, std::time::Instant::now());
                 return Finding {
@@ -623,18 +660,63 @@ impl Trust {
             }
             Check::Unsigned => (None, "geçerli imza yok".into()),
         };
-        self.retries.settled(path);
         let verdict = windows_verdict(path, signature.as_ref(), &self.dirs);
+        if verdict == Verdict::Trusted {
+            self.retries.settled(path);
+        }
         Finding { verdict, provisional: false, detail: Some(detail) }
+    }
+
+    /// Read the list of programs the user vouched for if it has changed. Says
+    /// whether it has.
+    #[cfg(windows)]
+    fn reload_trusted(&mut self, log: &EventLog) -> bool {
+        // Judging reads it as well, so the change may have been seen already.
+        let seen = self.user.list.clone();
+        let changed = self.user.refresh();
+        if let Some(problem) = self.user.problem.take() {
+            log.warn("browser-shield", problem);
+        }
+        changed && seen != self.user.list
+    }
+
+    /// Did the user vouch for this process? The file is hashed once per process
+    /// and version, like the signature check and with the same limit: it is the
+    /// file on disk, not the running image.
+    #[cfg(windows)]
+    fn vouched(&mut self, pid: u32, started: Option<u64>, exe: &Path) -> bool {
+        let started = started.filter(|&s| s > live::GONE);
+        if started.is_some_and(|s| self.user.list.has_process(pid, s)) {
+            return true;
+        }
+        let Some(wanted) = exe.to_str().and_then(|p| self.user.list.hash_of(p)) else { return false };
+        let Some(file) = file_id(exe) else { return false };
+        let key = started.map(|s| (pid, s, file.clone()));
+        if let Some(known) = key.as_ref().and_then(|k| self.hashes.get(k)) {
+            return known == wanted;
+        }
+        let Ok(hash) = crate::trusted::sha256_of(exe) else { return false };
+        // Swapped meanwhile: the answer fits neither version.
+        if file_id(exe) != Some(file) {
+            return false;
+        }
+        let same = hash == wanted;
+        if let Some(key) = key {
+            if self.hashes.len() >= 4096 {
+                self.hashes.clear();
+            }
+            self.hashes.insert(key, hash);
+        }
+        same
     }
 
     /// Check the signature of `exe`, once per process and file version. `org`
     /// follows from the path, so it needs no place in the key.
     #[cfg(windows)]
-    fn signature(&mut self, pid: u32, exe: &Path, org: &str) -> crate::authenticode::Check {
+    fn signature(&mut self, pid: u32, started: Option<u64>, exe: &Path, org: &str) -> crate::authenticode::Check {
         use crate::authenticode::{check, Check};
         let Some(file) = file_id(exe) else { return Check::Unchecked };
-        let key = process_started(pid).map(|started| (pid, started, file.clone()));
+        let key = started.filter(|&s| s > live::GONE).map(|started| (pid, started, file.clone()));
         if let Some(known) = key.as_ref().and_then(|k| self.signatures.get(k)) {
             return Check::Signed(known.clone());
         }
@@ -658,8 +740,8 @@ impl Trust {
     pub fn judge(&mut self, access: &Access, log: &EventLog) -> Verdict {
         // Read before the check, which takes a while: the process may exit
         // meanwhile and its pid go to another.
-        let started = process_started(access.pid);
-        let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new));
+        let started = access.started.or_else(|| process_started(access.pid));
+        let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new), started);
         self.report(access, started, &finding, log);
         finding.verdict
     }
@@ -685,7 +767,7 @@ impl Trust {
         });
         let mut found: Vec<Access> = Vec::new();
         for (access, started) in again {
-            let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new));
+            let finding = self.examine(access.pid, &access.name, access.exe.as_deref().map(Path::new), started);
             match finding.verdict {
                 Verdict::Trusted => {}
                 // Still undecided. Already logged, so only keep it on the list.
@@ -709,6 +791,8 @@ impl Trust {
     fn report(&mut self, access: &Access, started: Option<u64>, finding: &Finding, log: &EventLog) -> bool {
         let &Finding { verdict, provisional, ref detail } = finding;
         let Access { pid, name, file, .. } = access;
+        // Chosen by the program that is being reported.
+        let name = printable(name);
         match verdict {
             Verdict::Trusted => {}
             Verdict::AlertOnly => {
@@ -736,7 +820,7 @@ impl Trust {
 
     /// Only Windows has alert-only processes.
     #[cfg(not(windows))]
-    fn examine(&mut self, pid: u32, name: &str, exe: Option<&Path>) -> Finding {
+    fn examine(&mut self, pid: u32, name: &str, exe: Option<&Path>, _started: Option<u64>) -> Finding {
         if self.recognises(pid, name, exe) {
             Verdict::Trusted.into()
         } else {
@@ -798,12 +882,15 @@ impl Trust {
     }
 }
 
+/// A process holding a file open, with its start time where that is known.
+type Opener = (u32, Option<u64>);
+
 /// Which PIDs currently hold `path` open (unix: via `lsof`).
 #[cfg(unix)]
-fn openers_of(path: &str) -> Vec<u32> {
+fn openers_of(path: &str) -> Vec<Opener> {
     use std::process::Command;
     match Command::new("lsof").args(["-t", "--", path]).output() {
-        Ok(out) => parse_lsof_pids(&String::from_utf8_lossy(&out.stdout)),
+        Ok(out) => parse_lsof_pids(&String::from_utf8_lossy(&out.stdout)).into_iter().map(|p| (p, None)).collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -812,7 +899,7 @@ fn openers_of(path: &str) -> Vec<u32> {
 /// the documented API installers use to find processes locking a file; no
 /// administrator rights or driver needed).
 #[cfg(windows)]
-fn openers_of(path: &str) -> Vec<u32> {
+fn openers_of(path: &str) -> Vec<Opener> {
     use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
     use windows_sys::Win32::System::RestartManager::{
         RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_PROCESS_INFO,
@@ -836,7 +923,14 @@ fn openers_of(path: &str) -> Vec<u32> {
                 let buf = if infos.is_empty() { std::ptr::null_mut() } else { infos.as_mut_ptr() };
                 match RmGetList(session, &mut needed, &mut count, buf, &mut reasons) {
                     0 => {
-                        pids = infos[..count as usize].iter().map(|i| i.Process.dwProcessId).collect();
+                        pids = infos[..count as usize]
+                            .iter()
+                            .map(|i| {
+                                let t = i.Process.ProcessStartTime;
+                                let started = u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+                                (i.Process.dwProcessId, Some(started))
+                            })
+                            .collect();
                         break;
                     }
                     ERROR_MORE_DATA => infos = vec![std::mem::zeroed(); needed as usize],
@@ -850,7 +944,7 @@ fn openers_of(path: &str) -> Vec<u32> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn openers_of(_path: &str) -> Vec<u32> {
+fn openers_of(_path: &str) -> Vec<Opener> {
     Vec::new()
 }
 
@@ -869,17 +963,33 @@ pub fn scan(
     let mut seen: HashSet<u32> = HashSet::new();
     for file in &browser.secret_files {
         let fpath = file.display().to_string();
-        for pid in openers_of(&fpath) {
+        for (pid, started) in openers_of(&fpath) {
+            // A frozen process keeps its files open; that is no new alert.
+            if cfg!(windows)
+                && incident::shared().frozen_for(pid, started).is_some()
+                && incident::shared().add_file(pid, &fpath).is_some()
+            {
+                continue;
+            }
             if pid == self_pid || !seen.insert(pid) {
                 continue;
             }
             let proc_ = sys.process(Pid::from_u32(pid));
-            let name = proc_
+            let mut name = proc_
                 .map(|p| p.name().to_string_lossy().to_string())
                 .unwrap_or_else(|| "<unknown>".into());
             let exe_path = proc_.and_then(|p| p.exe());
-            let exe = exe_path.map(|e| e.display().to_string());
-            let access = Access { pid, name, exe, file: fpath.clone() };
+            let mut exe = exe_path.map(|e| e.display().to_string());
+            // The process table is from before the files were looked at. If the
+            // opener is still there, it says itself what it is.
+            if let Some(started) = started {
+                let now = platform::find_process(pid).filter(|now| now.started_at(started));
+                if let Some(now) = now.and_then(|now| now.exe) {
+                    name = now.rsplit('\\').next().unwrap_or_default().to_string();
+                    exe = Some(now);
+                }
+            }
+            let access = Access { pid, name, exe, file: fpath.clone(), started };
             match trust.judge(&access, log) {
                 Verdict::Trusted => {}
                 // Its other files are worth an alert too.
@@ -930,22 +1040,39 @@ pub fn run_all(
     if !cfg!(any(unix, windows)) {
         log.warn("browser-shield", "open-file detection is not available on this platform");
     }
+    #[cfg(windows)]
+    live::run(browsers, armed, log, period, &stop);
+    #[cfg(not(windows))]
+    guard(browsers, armed, log, period, &stop);
+    log.info("browser-shield", format!("stopped guarding {names}"));
+}
+
+/// Watch live if possible, and poll otherwise.
+#[cfg(not(windows))]
+fn guard(browsers: Vec<Installed>, armed: bool, log: &EventLog, period: Duration, stop: &Arc<AtomicBool>) {
+    let _off = live::OffWhenDone;
     #[cfg(target_os = "macos")]
-    if live_available(log) {
-        match run_live(&browsers, armed, log, &stop) {
-            Ok(()) => {
-                log.info("browser-shield", format!("stopped guarding {names}"));
-                return;
+    let why_not = if live_available(log) {
+        live::set_state(LiveState::Polling("canlı izleme hazırlanıyor".into()));
+        match run_live(&browsers, armed, log, stop) {
+            Ok(()) => return,
+            Err(why) => {
+                log.warn(
+                    "browser-shield",
+                    format!(
+                        "live monitoring unavailable: {why} — falling back to polling every {}s, which can miss a fast copy",
+                        period.as_secs()
+                    ),
+                );
+                why
             }
-            Err(why) => log.warn(
-                "browser-shield",
-                format!(
-                    "live monitoring unavailable: {why} — falling back to polling every {}s, which can miss a fast copy",
-                    period.as_secs()
-                ),
-            ),
         }
-    }
+    } else {
+        live_blocker(platform::is_root()).unwrap_or("eslogger bulunamadı").to_string()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let why_not = "bu sistemde canlı izleme yok".to_string();
+    live::set_state(LiveState::Polling(why_not));
     let all = Arc::new(browsers.clone());
     let loops: Vec<_> = browsers
         .into_iter()
@@ -957,12 +1084,12 @@ pub fn run_all(
     for l in loops {
         let _ = l.join();
     }
-    log.info("browser-shield", format!("stopped guarding {names}"));
 }
 
 /// The polling guard for one browser. `peers` is every installed browser
 /// (including `browser` itself) so a signed peer browser reading this
 /// browser's files during a legit import flow is not treated as a stealer.
+#[cfg(not(windows))]
 fn poll(browser: &Installed, peers: &[Installed], armed: bool, log: &EventLog, period: Duration, stop: &AtomicBool) {
     let self_pid = std::process::id();
     let mut trust = Trust::with_peers(browser, peers);
@@ -1090,6 +1217,7 @@ fn run_live(browsers: &[Installed], armed: bool, log: &EventLog, stop: &Arc<Atom
         };
         if ev.pid == self_pid {
             if !verified.swap(true, Ordering::Relaxed) {
+                live::set_state(LiveState::Live);
                 log.info("browser-shield", "live monitoring active (Endpoint Security): every access is seen as it happens");
             }
             continue;
@@ -1366,7 +1494,7 @@ mod tests {
         assert_eq!(retries.failed("a.exe", at(6)), Verdict::Intruder);
         // Waiting or starting again does not earn a new grace period...
         assert_eq!(retries.failed("a.exe", at(9000)), Verdict::Intruder);
-        // ...only a completed check does. Other files are counted separately.
+        // ...only being recognised as the browser does. Other files are counted separately.
         assert_eq!(retries.failed("b.exe", at(6)), Verdict::AlertOnly);
         retries.settled("a.exe");
         assert_eq!(retries.failed("a.exe", at(9001)), Verdict::AlertOnly);
@@ -1448,7 +1576,7 @@ mod tests {
     fn alert_only_accesses_are_logged_once_and_never_contained() {
         let log = EventLog::new(false);
         let mut trust = Trust::new(&chrome());
-        let access = |pid, file: &str| Access { pid, name: "x.exe".into(), exe: None, file: file.into() };
+        let access = |pid, file: &str| Access { pid, name: "x.exe".into(), exe: None, file: file.into(), started: None };
         for _ in 0..3 {
             assert!(!trust.report(&access(7, "Cookies"), None, &Verdict::Trusted.into(), &log));
         }
@@ -1497,9 +1625,20 @@ mod tests {
     }
 
     #[test]
+    fn a_program_name_cannot_forge_a_log_line() {
+        let log = EventLog::new(false);
+        let name = "x\n[ALERT] \u{202e}exe.exe".to_string();
+        let access = Access { pid: 7, name, exe: None, file: "Cookies".into(), started: None };
+        for verdict in [Verdict::AlertOnly, Verdict::Intruder] {
+            Trust::new(&chrome()).report(&access, None, &verdict.into(), &log);
+        }
+        assert!(log.snapshot().iter().all(|e| !e.message.contains(['\n', '\u{202e}'])));
+    }
+
+    #[test]
     fn intruder_alert_says_what_the_signature_named() {
         let log = EventLog::new(false);
-        let access = Access { pid: 7, name: "x.exe".into(), exe: None, file: "Cookies".into() };
+        let access = Access { pid: 7, name: "x.exe".into(), exe: None, file: "Cookies".into(), started: None };
         let finding = Finding { detail: Some("imza: X".into()), ..Verdict::Intruder.into() };
         Trust::new(&chrome()).report(&access, None, &finding, &log);
         let message = &log.snapshot()[0].message;
@@ -1513,7 +1652,7 @@ mod tests {
         let (_local, exe, mut trust) = per_user_chrome();
         let log = EventLog::new(false);
         let me = std::process::id();
-        let access = Access { pid: me, name: "chrome.exe".into(), exe: Some(exe.display().to_string()), file: "Cookies".into() };
+        let access = Access { pid: me, name: "chrome.exe".into(), exe: Some(exe.display().to_string()), file: "Cookies".into(), started: None };
         // Unsigned, so an intruder if it were still the same process.
         let entry = |started| Alerted { access: access.clone(), started, provisional: true };
         trust.alerted.push(entry(Some(1)));
@@ -1570,6 +1709,25 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_program_the_user_vouched_for_is_trusted_until_its_file_changes() {
+        let (_local, exe, mut trust) = per_user_chrome();
+        // No list on disk: the one set here stays.
+        trust.user = crate::trusted::Watched::new(None, |_| Ok(()));
+        let me = std::process::id();
+        let path = exe.display().to_string();
+        assert_eq!(trust.verdict(me, "chrome.exe", Some(&exe)), Verdict::Intruder);
+        trust.user.list.trust_program(&path, &crate::trusted::sha256_of(&exe).unwrap());
+        assert_eq!(trust.verdict(me, "chrome.exe", Some(&exe)), Verdict::Trusted);
+        std::fs::write(&exe, b"something else").unwrap();
+        assert_eq!(trust.verdict(me, "chrome.exe", Some(&exe)), Verdict::Intruder);
+        // One process, whatever it runs; not another that had the pid.
+        trust.user.list.trust_process(me, process_started(me).unwrap());
+        assert_eq!(trust.verdict(me, "chrome.exe", Some(&exe)), Verdict::Trusted);
+        assert!(!trust.vouched(me, Some(live::GONE), &exe));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_locked_exe_is_rechecked_even_after_it_let_go_of_the_file() {
         use std::os::windows::fs::OpenOptionsExt;
         let (_local, exe, mut trust) = per_user_chrome();
@@ -1579,6 +1737,7 @@ mod tests {
             name: "chrome.exe".into(),
             exe: Some(exe.display().to_string()),
             file: "Cookies".into(),
+            started: None,
         };
         let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
         assert_eq!(trust.judge(&access, &log), Verdict::AlertOnly);
@@ -1593,9 +1752,11 @@ mod tests {
         assert!(trust.recheck(&log).is_empty(), "handed over once");
         drop(lock);
 
-        // Readable again: the check completes, so the count starts over.
+        // Readable again and found to be an intruder: that earns no new grace.
         assert_eq!(trust.judge(&access, &log), Verdict::Intruder);
-        assert!(trust.retries.0.is_empty());
+        assert_eq!(trust.retries.0.len(), 1);
+        let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
+        assert_eq!(trust.judge(&access, &log), Verdict::Intruder);
     }
 
     #[cfg(windows)]

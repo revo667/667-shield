@@ -165,6 +165,31 @@ pub fn uninstall(log: &EventLog) -> Result<()> {
         uninstall_autostart(log)?;
     }
     println!("Otomatik başlatma kaldırıldı.");
+    #[cfg(windows)]
+    restore_audit(log)?;
+    Ok(())
+}
+
+/// Put back the Windows audit settings that live monitoring changed. Comes last
+/// because it needs administrator rights, which the rest does not.
+#[cfg(windows)]
+fn restore_audit(log: &EventLog) -> Result<()> {
+    // Nothing to undo if live monitoring never ran. Asking for the protected
+    // folder would create it.
+    let used = crate::trusted::list_path().is_some_and(|p| p.parent().is_some_and(|dir| dir.exists()));
+    if !used {
+        return Ok(());
+    }
+    const RETRY: &str = "Yönetici olarak yeniden dene: shield667 uninstall";
+    if is_running() {
+        // It would switch auditing on again.
+        return Err(anyhow!("667 Shield hâlâ çalışıyor, Windows denetim ayarları geri alınmadı. {RETRY}"));
+    }
+    crate::winaudit::protected_state_dir()
+        .and_then(|state| crate::winaudit::AuditSetup::restore(&state))
+        .with_context(|| format!("Windows denetim ayarları geri alınamadı. {RETRY}"))?;
+    log.action("service", "restored the Windows audit settings");
+    println!("Windows denetim ayarları eski haline getirildi.");
     Ok(())
 }
 

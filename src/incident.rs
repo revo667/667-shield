@@ -10,10 +10,25 @@ use crate::platform::{self, Contained, Containment, Ended, ProcessStamp};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Older incidents are dropped beyond this many.
 const MAX_INCIDENTS: usize = 200;
+
+/// The reason of a [`Contained::Failed`] that is no failure.
+const RESUMED: &str = "resumed by the user";
+
+/// What to do whenever secrets may have been read.
+const ADVICE: &str =
+    "Çerezlerin okunmuş olabilir. Önemli hesaplarında tüm oturumları kapat ve şifrelerini değiştir.";
+
+/// The incidents of this process, fed by every guard running in it.
+pub fn shared() -> &'static Incidents {
+    static SHARED: Incidents = Incidents::new();
+    &SHARED
+}
 
 impl Contained {
     /// What to tell the user. The files were read before anything could be
@@ -25,15 +40,22 @@ impl Contained {
             Contained::AlreadyGone { .. } => {
                 "Program dondurulamadan kapandı, geride bıraktığı işlemler donduruldu."
             }
+            Contained::Failed { reason, .. } if reason == RESUMED => {
+                "Programı sen devam ettirdin, şu anda çalışıyor olabilir."
+            }
             Contained::Failed { .. } => {
                 "Program durdurulamadı, hâlâ çalışıyor olabilir. İnternet bağlantını kes."
             }
         };
-        format!(
-            "{what} Çerezlerin okunmuş olabilir. Önemli hesaplarında tüm oturumları kapat ve \
-             şifrelerini değiştir."
-        )
+        format!("{what} {ADVICE}")
     }
+}
+
+/// How the user closed an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Ending {
+    Terminated,
+    Trusted,
 }
 
 /// One program caught reading browser secrets.
@@ -49,9 +71,31 @@ pub struct Incident {
     pub outcome: Contained,
     /// Still waiting for the user to end or trust the program.
     pub open: bool,
+    /// `None` while open.
+    pub ending: Option<Ending>,
+    /// When something was last frozen for it.
+    #[serde(skip)]
+    frozen_at: Option<Instant>,
     /// The processes this incident is about, as they were when frozen.
     #[serde(skip)]
     processes: Vec<(u32, ProcessStamp)>,
+}
+
+/// A process that read a secret file, as it was when the read was noticed.
+#[derive(Debug, Clone, Copy)]
+pub struct Reader<'a> {
+    pub pid: u32,
+    pub exe: Option<&'a str>,
+    /// See [`platform::contain_tree`].
+    pub started: Option<u64>,
+}
+
+/// What [`Incidents::contain`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub id: u64,
+    /// Worth telling the user: a new incident, or its outcome has changed.
+    pub news: bool,
 }
 
 /// What [`Incidents::trust`] leaves for the caller to do.
@@ -64,6 +108,26 @@ pub struct Trusted {
 }
 
 impl Incident {
+    /// What to tell the user about it now.
+    pub fn user_text(&self) -> String {
+        match self.ending {
+            None => self.outcome.user_text(),
+            Some(Ending::Terminated) => format!("Program sonlandırıldı. {ADVICE}"),
+            Some(Ending::Trusted) => "Bu programa güvendin, çalışmaya devam ediyor.".into(),
+        }
+    }
+
+    /// When the reader started, if it could be identified.
+    pub fn reader_started(&self) -> Option<u64> {
+        self.stamp(self.pid).map(|s| s.started).filter(|&s| s != 0)
+    }
+
+    /// The frozen processes with their start times.
+    pub fn frozen(&self) -> Vec<(u32, u64)> {
+        let pids = self.outcome.frozen_pids().iter();
+        pids.filter_map(|&pid| Some((pid, self.stamp(pid)?.started))).collect()
+    }
+
     fn stamp(&self, pid: u32) -> Option<&ProcessStamp> {
         self.processes.iter().find(|(p, _)| *p == pid).map(|(_, s)| s)
     }
@@ -81,6 +145,11 @@ impl Incident {
         let (resume, skipped) =
             self.outcome.frozen_pids().iter().copied().partition(|&pid| self.holds_frozen(pid));
         Trusted { resume, skipped }
+    }
+
+    fn close(&mut self, ending: Ending) {
+        self.open = false;
+        self.ending = Some(ending);
     }
 
     fn add_file(&mut self, file: &str) {
@@ -124,11 +193,74 @@ struct Store {
 #[derive(Default)]
 pub struct Incidents {
     inner: Mutex<Store>,
+    /// Held while containing: see [`Incidents::contain`].
+    turn: Mutex<()>,
 }
 
 impl Incidents {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self { inner: Mutex::new(Store { last_id: 0, items: VecDeque::new() }), turn: Mutex::new(()) }
+    }
+
+    /// Freeze the reader of `file` with everything it started, and record it.
+    /// One that is frozen already only gets the file added. The other arguments
+    /// are those of [`platform::contain_tree`]; frozen processes count as
+    /// `protected` without asking.
+    ///
+    /// Every guard has to contain through here. One reader is often noticed
+    /// twice at the same time, and freezing it twice would take two resumes on
+    /// Windows.
+    pub fn contain(
+        &self,
+        reader: &Reader,
+        file: &str,
+        protected: &mut dyn FnMut(u32, &str, Option<&Path>) -> bool,
+        log: &EventLog,
+    ) -> Recorded {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let &Reader { pid, exe, started } = reader;
+        if self.frozen_for(pid, started).is_some() {
+            if let Some(id) = self.add_file(pid, file) {
+                return Recorded { id, news: false };
+            }
+        }
+        let name = exe.unwrap_or("<unknown>");
+        // A second firewall rule for the same program would only pile up.
+        let blocked = self.lock().items.iter().any(|i| i.open && i.exe == name);
+        let done = platform::contain_tree(
+            pid,
+            exe.filter(|_| !blocked),
+            started,
+            &mut |p, name, exe| self.is_frozen(p) || protected(p, name, exe),
+            log,
+        );
+        self.record(pid, name, file, done, log)
+    }
+
+    /// How long ago this process was frozen, if it still is as far as we know.
+    /// With a `started` of another process that had the pid, the answer is `None`.
+    pub fn frozen_for(&self, pid: u32, started: Option<u64>) -> Option<Duration> {
+        let store = self.lock();
+        let incident = store.items.iter().find(|i| i.open && i.holds_frozen(pid))?;
+        let same = started.is_none_or(|s| incident.stamp(pid).is_some_and(|stamp| stamp.started_at(s)));
+        same.then(|| incident.frozen_at.map(|at| at.elapsed()).unwrap_or_default())
+    }
+
+    /// A process we froze reads files again: some other program resumed it.
+    /// Resuming it here as well makes sure that no suspension of ours is left,
+    /// so that it can be frozen anew and one resume still wakes it.
+    pub fn resumed_elsewhere(&self, pid: u32, log: &EventLog) {
+        if self.is_frozen(pid) {
+            let _ = platform::resume_process(pid, log);
+            self.mark_resumed(pid);
+        }
+    }
+
+    /// Note another file in an open incident.
+    pub fn note_file(&self, id: u64, file: &str) {
+        if let Ok(incident) = self.lock().open(id) {
+            incident.add_file(file);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -139,6 +271,10 @@ impl Incidents {
     /// about it. Joins the open incident of the same process if there is one.
     /// Returns the id.
     pub fn add(&self, pid: u32, exe: &str, file: &str, done: Containment, log: &EventLog) -> u64 {
+        self.record(pid, exe, file, done, log).id
+    }
+
+    fn record(&self, pid: u32, exe: &str, file: &str, done: Containment, log: &EventLog) -> Recorded {
         let Containment { outcome, processes } = done;
         let mut store = self.lock();
         let reader = processes.iter().find(|(p, _)| *p == pid).map(|(_, s)| s);
@@ -155,8 +291,12 @@ impl Incidents {
                     None => known.processes.push((p, stamp)),
                 }
             }
+            if !outcome.frozen_pids().is_empty() {
+                known.frozen_at = Some(Instant::now());
+            }
+            let before = known.outcome.clone();
             merge_outcome(&mut known.outcome, outcome);
-            return known.id;
+            return Recorded { id: known.id, news: known.outcome != before };
         }
 
         store.last_id += 1;
@@ -167,8 +307,10 @@ impl Incidents {
             pid,
             exe: exe.to_string(),
             files: vec![file.to_string()],
+            frozen_at: (!outcome.frozen_pids().is_empty()).then(Instant::now),
             outcome,
             open: true,
+            ending: None,
             processes,
         });
         let mut dropped = None;
@@ -186,7 +328,7 @@ impl Incidents {
                 format!("too many open incidents — dropped #{} ({}); pids that stay frozen: {pids}", old.id, old.exe),
             );
         }
-        id
+        Recorded { id, news: true }
     }
 
     /// All incidents, newest first.
@@ -220,7 +362,7 @@ impl Incidents {
             i.outcome = match &i.outcome {
                 // "Frozen" is about the reader.
                 Contained::Frozen(_) if pid == i.pid => {
-                    Contained::Failed { reason: "resumed by the user".into(), frozen: left }
+                    Contained::Failed { reason: RESUMED.into(), frozen: left }
                 }
                 Contained::Frozen(_) => Contained::Frozen(left),
                 Contained::AlreadyGone { .. } => Contained::AlreadyGone { frozen: left },
@@ -266,7 +408,7 @@ impl Incidents {
                 "İşlem numarası artık başka bir programa ait olabilir. Kimliği doğrulanamayan işlem sonlandırılmadı."
             ));
         }
-        incident.open = false;
+        incident.close(Ending::Terminated);
         Ok(killed)
     }
 
@@ -276,7 +418,7 @@ impl Incidents {
     pub fn trust(&self, id: u64) -> Result<Trusted> {
         let mut store = self.lock();
         let incident = store.open(id)?;
-        incident.open = false;
+        incident.close(Ending::Trusted);
         Ok(incident.sort_frozen())
     }
 }
@@ -660,5 +802,64 @@ mod tests {
             child.0.wait().unwrap();
         }
         assert_eq!(child.running(), trusted);
+    }
+
+    #[test]
+    fn a_reader_is_contained_once_however_often_it_is_noticed() {
+        let log = EventLog::new(false);
+        let mut child = Sleeper::start();
+        let pid = child.0.id();
+        let now = platform::find_process(pid).unwrap();
+        let exe = now.exe.clone().unwrap();
+        let all = Incidents::new();
+        let reader = Reader { pid, exe: Some(&exe), started: Some(now.started) };
+        let mut nobody = |_: u32, _: &str, _: Option<&std::path::Path>| false;
+        let first = all.contain(&reader, "Cookies", &mut nobody, &log);
+        assert!(first.news);
+        assert!(all.frozen_for(pid, Some(now.started)).is_some());
+        let again = all.contain(&reader, "Login Data", &mut nobody, &log);
+        assert_eq!((again.id, again.news), (first.id, false));
+        assert_eq!(all.list()[0].files, ["Cookies", "Login Data"]);
+        let froze = log.snapshot().iter().filter(|e| e.message.starts_with("suspended pid")).count();
+        assert_eq!(froze, 1);
+
+        // Another process had this pid when the file was read.
+        let gone = Reader { started: Some(1), exe: Some(GAME), ..reader };
+        assert!(all.frozen_for(pid, Some(1)).is_none());
+        let other = all.contain(&gone, "Cookies", &mut nobody, &log);
+        assert_ne!(other.id, first.id);
+        assert!(matches!(all.list()[0].outcome, Contained::AlreadyGone { .. }));
+
+        // Resumed by another program: frozen again on its next read.
+        all.resumed_elsewhere(pid, &log);
+        assert!(!all.is_frozen(pid));
+        let back = all.contain(&reader, "Web Data", &mut nobody, &log);
+        assert_eq!((back.id, back.news), (first.id, true));
+        assert!(all.is_frozen(pid));
+        all.terminate(first.id, &log).unwrap();
+        child.0.wait().unwrap();
+    }
+
+    #[test]
+    fn text_after_a_deliberate_choice_does_not_speak_of_failure() {
+        let log = EventLog::new(false);
+        let mut child = Sleeper::start();
+        let pid = child.0.id();
+        let all = Incidents::new();
+        let id = add(&all, pid, GAME, "Cookies", Contained::Frozen(vec![pid]), &log);
+        assert!(all.list()[0].user_text().contains("donduruldu"));
+        all.mark_resumed(pid);
+        let text = all.list()[0].user_text();
+        assert!(!text.contains("durdurulamadı") && text.contains("devam ettir"), "{text}");
+        assert!(text.contains("Çerezlerin okunmuş olabilir"), "{text}");
+        all.trust(id).unwrap();
+        let text = all.list()[0].user_text();
+        assert!(!text.contains("durdurulamadı") && text.contains("güven"), "{text}");
+
+        let id = add(&all, pid, GAME, "Cookies", Contained::Frozen(vec![pid]), &log);
+        all.terminate(id, &log).unwrap();
+        child.0.wait().unwrap();
+        let text = all.list()[0].user_text();
+        assert!(text.contains("sonlandırıldı") && text.contains("Çerezlerin okunmuş olabilir"), "{text}");
     }
 }

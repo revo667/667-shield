@@ -743,6 +743,11 @@ impl ProcessStamp {
             && (cfg!(windows) || self.exe.is_some() && self.exe == other.exe)
     }
 
+    /// Did this process start at `started`?
+    pub(crate) fn started_at(&self, started: u64) -> bool {
+        same_time(self.started, started)
+    }
+
     /// No sign of being another process: enough to freeze or resume it.
     pub(crate) fn unchanged(&self, other: &ProcessStamp) -> bool {
         same_time(self.started, other.started)
@@ -910,6 +915,26 @@ pub fn user_home(user: &str) -> Option<PathBuf> {
         let text = String::from_utf8_lossy(&out.stdout);
         let dir = text.trim().split(':').nth(5)?;
         (!dir.is_empty()).then(|| PathBuf::from(dir))
+    }
+}
+
+/// Does this process run with administrator rights?
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+    // SAFETY: every pointer is to a live local; the token is closed once.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let ok = GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, &mut size);
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
     }
 }
 

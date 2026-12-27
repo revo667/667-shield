@@ -36,8 +36,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Without the integration tests: they change the machine-wide audit
+      # policy, so they run alone, one by one, in the next step.
       - name: Test
-        run: cargo test
+        run: cargo test --lib --bins
+
+      - name: Test live monitoring
+        run: cargo test --test windows_live --test winaudit -- --test-threads=1 --nocapture
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
