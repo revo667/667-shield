@@ -180,7 +180,7 @@ protection and open the dashboard, as described above.
 |------------|---------------|---------|
 | Browser detection, inspector, scanner, clipper, watchdog, webhook, hosts | ✅ | ✅ |
 | Browser Shield open-handle detection | ✅ macOS as root: live (Endpoint Security via `eslogger`); otherwise 2 s `lsof` polling | ✅ 2 s polling (Restart Manager) |
-| Browser Shield trust by code signature | ✅ macOS (`codesign`, Team ID); Linux: name + install folder | ⏳ name + install folder (Authenticode planned) |
+| Browser Shield trust by code signature | ✅ macOS (`codesign`, Team ID); Linux: name + install folder | ✅ install folder + Authenticode signer (Zen: install folder only) |
 | Process freeze/resume | ✅ (SIGSTOP/CONT) | ✅ (`NtSuspendProcess`/`NtResumeProcess`) |
 | Panic network/DNS/session-lock | ✅ | ✅ |
 | Firewall C2 port block | ⏳ pf/nftables module planned | ✅ (`netsh`) |

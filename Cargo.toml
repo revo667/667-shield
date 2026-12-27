@@ -38,10 +38,11 @@ getrandom = "0.2"
 eframe = { version = "0.29", optional = true, default-features = false, features = ["glow", "default_fonts"] }
 egui = { version = "0.29", optional = true }
 
-# Windows-only native calls: process suspend/resume and Restart Manager
-# (which processes hold a file open). Already in the tree via sysinfo/arboard.
+# Windows-only native calls: process suspend/resume, Restart Manager (which
+# processes hold a file open), Authenticode checks and system folders. Already
+# in the tree via sysinfo/arboard.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_RestartManager"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_RestartManager", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_System_Com", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tempfile = "3"

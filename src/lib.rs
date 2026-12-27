@@ -18,6 +18,8 @@
 //! Every subsystem reports into a shared [`log::EventLog`] — the backend behind
 //! the "l0g" screen in the GUI and the live output in the CLI.
 
+#[cfg(windows)]
+pub mod authenticode;
 pub mod browser_shield;
 pub mod browsers;
 pub mod clipboard;
