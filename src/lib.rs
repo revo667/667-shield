@@ -11,6 +11,7 @@
 //! * [`scanner`]        — deep disk/temp scan for embedded exfil hooks
 //! * [`browsers`]       — detect installed browsers and their secret stores
 //! * [`browser_shield`] — watch a browser's cookie/password files for non-browser readers
+//! * [`incident`]       — record of contained programs and what they had read
 //!
 //! Platform-specific layers (firewall rules, process freeze, the panic switch)
 //! live in [`platform`] and are selected at compile time.
@@ -30,6 +31,7 @@ pub mod dpi;
 #[cfg(target_os = "macos")]
 pub mod eslog;
 pub mod hosts;
+pub mod incident;
 pub mod shell_integration;
 pub mod inspector;
 pub mod log;
